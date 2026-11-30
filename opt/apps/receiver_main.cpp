@@ -1,6 +1,5 @@
 #include "radio/receiver.h"
 
-#include "common/settings.h"
 #include "helpers.h"
 
 #include <chrono>
@@ -45,7 +44,7 @@ int main(int argc, char** argv) {
     while (std::chrono::steady_clock::now() - start <
            std::chrono::duration<double>(capture_duration)) {
 
-        auto chunk = rx->receive(settings::RX_CHUNK_SIZE);
+        auto chunk = rx->receive(RX_CHUNK_SIZE);
 
         for (std::size_t ch = 0; ch < chunk.samples.size(); ++ch) {
 

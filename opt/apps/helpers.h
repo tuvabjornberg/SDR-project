@@ -1,7 +1,6 @@
 #pragma once
 // #include "common/config.h"
 #include "common/jpeg.h"
-#include "common/settings.h"
 #include "iq_recording.h"
 #include "mac/packet.h"
 #include "pipeline/rx_pipeline.h"
@@ -21,25 +20,17 @@
 #include <unordered_map>
 #include <vector>
 
-struct PacketLog {
-    uint32_t sequence = 0;
-    double tx_time = 0.0;
-    double rx_time = 0.0;
-    bool received = false;
-    std::size_t bit_errors = 0;
-};
-
 struct TestConfig {
     std::size_t num_packets = 0;
     std::size_t payload_size = 32;
     int packet_interval_ms = 10;
 
     std::string mode;
-    std::size_t tx_channels;
-    std::size_t rx_channels;
+    std::size_t tx_channels = 2;
+    std::size_t rx_channels = 2;
     bool single_sdr = false;
-    std::string tx_serial;
-    std::string rx_serial;
+    std::string tx_serial = "31993E7";
+    std::string rx_serial = "31993F0";
     double capture_s = 0.0;
 
     std::string out_dir = "tests/outlog"; // where the CSV files go
@@ -104,8 +95,13 @@ struct RunSummary {
     double ber = 0.0;
 };
 
-// Artificial payload
-// Counter that wraps after 255
+/**
+ * @brief Generates a payload starting from the given sequence number and counts up, wraps after 255
+ *
+ * @param sequence sequence number of the packet
+ * @param payload_size desired payload size in bytes
+ * @return generated payload as a vector of bytes
+ */
 inline std::vector<uint8_t> make_test_payload(std::size_t sequence, std::size_t payload_size) {
     std::vector<uint8_t> payload(payload_size);
 
@@ -116,6 +112,12 @@ inline std::vector<uint8_t> make_test_payload(std::size_t sequence, std::size_t 
     return payload;
 }
 
+/**
+ * @brief Counts the number of high bits in a 32-bit integer
+ *
+ * @param value the int whoch should be counted
+ * @return number of bits set to 1
+ */
 inline std::size_t bit_cnt(uint32_t value) {
     std::size_t count = 0;
 
@@ -127,6 +129,14 @@ inline std::size_t bit_cnt(uint32_t value) {
     return count;
 }
 
+/**
+ * @brief Reconsytructs byte data from complex samples
+ *
+ * The real component of the complex sample is the I-value and the imaginary the Q-value.
+ *
+ * @param captured_samples the raw IQ-samples, grouped by packet and channel
+ * @return a byte vector
+ */
 inline std::vector<uint8_t>
 reconstruct_bytes(const std::vector<std::vector<std::complex<float>>>& captured_samples) {
     std::vector<uint8_t> data;
@@ -149,6 +159,15 @@ struct Reconstruction {
     std::vector<uint8_t> lost; // 1 = byte never received
 };
 
+/**
+ * @brief Reconstructs the original file from successfully received packets.
+ *
+ * Missing bytes are set to 0, in order not to shift the entire sequence.
+ *
+ * @param received_packets packets recived by the receiver, decoded
+ * @param transmitted_payloads original transmitted payloads, in sequence order
+ * @return reconstructed data and a byte-loss map
+ */
 inline Reconstruction
 reconstruct_file(const std::vector<PacketStruct>& received_packets,
                  const std::vector<std::vector<uint8_t>>& transmitted_payloads) {
@@ -174,6 +193,12 @@ reconstruct_file(const std::vector<PacketStruct>& received_packets,
     return r;
 }
 
+/**
+ * @brief Flattens a vector of byte vectors to a single byte vector
+ *
+ * @param the vector to be flattened
+ * @return a single vector
+ */
 inline std::vector<uint8_t> flatten(const std::vector<std::vector<uint8_t>>& p) {
     std::vector<uint8_t> out;
     for (const auto& v : p)
@@ -181,10 +206,18 @@ inline std::vector<uint8_t> flatten(const std::vector<std::vector<uint8_t>>& p) 
     return out;
 }
 
-inline void save_jpeg(const std::vector<uint8_t>& data, const std::string& filename,
-                      const std::string& out_dir) {
+/**
+ * @brief Saves the reconstructed data into a file
+ *
+ * @param data the data to be written to file
+ * @param filename the filename of the output file
+ * @param our_dir the directory to save the file
+ * @param extension the extension of the file
+ */
+inline void save_file(const std::vector<uint8_t>& data, const std::string& filename,
+                      const std::string& out_dir, const std::string extension) {
     std::filesystem::create_directories(out_dir);
-    std::ofstream file(filename + ".jpg", std::ios::binary);
+    std::ofstream file(filename + extension, std::ios::binary);
 
     if (!file.is_open()) {
         throw std::runtime_error("Could not create output file");
@@ -194,8 +227,14 @@ inline void save_jpeg(const std::vector<uint8_t>& data, const std::string& filen
     file.close();
 }
 
-inline void save_metadata(const TestConfig& config, const std::string& recording_dir) {
-    std::ofstream file(recording_dir + "/metadata.csv");
+/**
+ * @brief Saves the configurations into a csv file
+ *
+ * @param config the configs to be saved
+ * @param out_dir the direcorry to save the file
+ */
+inline void save_metadata(const TestConfig& config, const std::string& out_dir) {
+    std::ofstream file(out_dir + "/metadata.csv");
 
     if (!file)
         throw std::runtime_error("Could not create metadata.csv");
@@ -231,8 +270,14 @@ inline void save_metadata(const TestConfig& config, const std::string& recording
         throw std::runtime_error("Error writing metadata.csv");
 }
 
-inline TestConfig load_metadata(const std::string& recording_dir) {
-    std::ifstream file(recording_dir + "/metadata.csv");
+/**
+ * @brief Loads test configurations from a csv file
+ *
+ * @param input_dir the directory where the metadata file is stored
+ * @return a populated TestConfig to be used in replaying a scenario
+ */
+inline TestConfig load_metadata(const std::string& input_dir) {
+    std::ifstream file(input_dir + "/metadata.csv");
 
     if (!file)
         throw std::runtime_error("Could not open metadata.csv");
@@ -287,7 +332,15 @@ inline TestConfig load_metadata(const std::string& recording_dir) {
     return config;
 }
 
-// ----------------------- Write to csv ------------------------
+/**
+ * @brief Determines which packet field a bit position belongs to
+ *
+ * For example bit 5 will belong to the preamble and bit 36 to the sequence number
+ *
+ * @param bit the bit position withing the packet
+ * @param payload_bytes the payload size in bytes
+ * @return name of the packet the bit belongs to
+ */
 inline const char* field_of(std::size_t bit, std::size_t payload_bytes) {
     const std::size_t header_end = PREAMBLE_SIZE + HEADER_SIZE;
     const std::size_t payload_end = header_end + payload_bytes * 8;
@@ -302,6 +355,13 @@ inline const char* field_of(std::size_t bit, std::size_t payload_bytes) {
     return "checksum";
 }
 
+/**
+ * @brief Opens a csv file and appends to it, or opens new if it doesn't exist
+ *
+ * @param path the path to the csv to be opened/created
+ * @param header the csv header to write if empty
+ * @return open output file stream
+ */
 inline std::ofstream open_append(const std::string& path, const std::string& header) {
     const bool fresh = !std::filesystem::exists(path) || std::filesystem::file_size(path) == 0;
     std::ofstream f(path, std::ios::app);
@@ -310,6 +370,18 @@ inline std::ofstream open_append(const std::string& path, const std::string& hea
     return f;
 }
 
+/**
+ * @brief Determines the reception status of a packet
+ *
+ * Possible return values:
+ * - "lost": No packet candidate was detected
+ * - "invalid": Packet was detected but failed checksum validation
+ * - "ok": Packet was received without bit errors
+ * - "valid_errors": Checksum passed, but bit errors were detected
+ *
+ * @param r the evaluation result
+ * @return description of packet status
+ */
 inline const char* status_of(const PacketResult& r) {
     if (!r.present)
         return "lost";
@@ -318,6 +390,16 @@ inline const char* status_of(const PacketResult& r) {
     return r.bit_errors == 0 ? "ok" : "valid_errors"; // checksum ok but something else is wrong
 }
 
+/**
+ * @brief Calculate and writes statistics to csv files
+ *
+ * Statistsics such as pdr, ber etc.
+ *
+ * @param out_dir directory of the output csv file
+ * @param info the configurations and performance results
+ * @param per_seq packet evaluations, indexed per sequence number
+ * @return summary of calculated statistics
+ */
 // per_seq[s] is the result for transmitted sequence number s (present == false -> lost).
 inline RunSummary write_results(const std::string& out_dir, const RunInfo& info,
                                 const std::vector<PacketResult>& per_seq) {
@@ -389,6 +471,13 @@ inline RunSummary write_results(const std::string& out_dir, const RunInfo& info,
 }
 
 // ---------------------- Evaluate ------------------------
+/**
+ * @brief Compares a transmitted packet with the received one
+ *
+ * @param tx the transmitted packets (original)
+ * @param rx the received packet (decoded)
+ * @return result containing statistics
+ */
 inline PacketResult compare_packets(const PacketStruct& tx, const PacketStruct& rx) {
     Packet builder;
     const auto tx_bits = builder.packet_to_bits(tx);
@@ -428,6 +517,15 @@ inline PacketResult compare_packets(const PacketStruct& tx, const PacketStruct& 
     return r;
 }
 
+/**
+ * @brief Decided which of the two packets is better.
+ *
+ * For the MRC to give more weight to a valid packet, and packets with less bit errors
+ *
+ * @param a first packet
+ * @param b second packet
+ * @return true if a is better than b
+ */
 // Several candidates can carry the same sequence number (duplicate detections, or a corrupted
 // sequence field). Keep the best one: checksum-valid first, then fewest bit errors.
 inline bool better(const PacketResult& a, const PacketResult& b) {
@@ -436,6 +534,18 @@ inline bool better(const PacketResult& a, const PacketResult& b) {
     return a.bit_errors < b.bit_errors;
 }
 
+/**
+ * @brief Evaluates received packets, with selected channels.
+ *
+ * Decodes, calculate statistics, writes to files.
+ *
+ * @param name name of the evaluation
+ * @param use0 enables the RX2 channel
+ * @param use1 enables the RX1 channel
+ * @param config the configs for the tests
+ * @param transmitted_payloads the original transmitted payload
+ * @param captured_samples the complex samples received from the receiver
+ */
 inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& config,
                      const std::vector<std::vector<uint8_t>>& transmitted_payloads,
                      const std::vector<std::vector<std::complex<float>>>& captured_samples) {
@@ -557,30 +667,41 @@ inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& c
         std::cout << "Total time for decoding:     " << info.timings.total_ms << " ms" << std::endl;
 
         std::string extension = std::filesystem::path(config.input_file).extension().string();
-        if (extension == ".jpg" || extension == ".jpeg") {
+        if (extension == ".jpg" || extension == ".jpeg" || extension == ".txt") {
             auto rec = reconstruct_file(received_packets, transmitted_payloads);
 
             std::string filename = std::filesystem::path(config.input_file).stem().string();
             std::string output_path = output_dir + "/" + filename + "_reconstructed";
 
-            save_jpeg(rec.data, output_path, output_dir); // raw, zero-filled (for comparison)
+            save_file(rec.data, output_path, output_dir,
+                      extension); // raw, zero-filled (for comparison)
 
             const std::size_t lost_bytes = std::count(rec.lost.begin(), rec.lost.end(), uint8_t{1});
             std::cout << "Lost bytes: " << lost_bytes << " / " << rec.data.size() << "\n";
 
-            try {
-                auto damaged =
-                    jpegres::find_damaged_intervals(flatten(transmitted_payloads), rec.lost);
-                auto img = jpegres::decode_and_mark(rec.data, damaged);
-                save_ppm(img, output_path + "_marked.ppm");
-                std::cout << "Marked image saved to: " << output_path << "_marked.png\n";
-            } catch (const std::exception& e) {
-                std::cerr << "Could not decode image (header packets lost?): " << e.what() << "\n";
+            if (extension == ".jpg" || extension == ".jpeg") {
+                try {
+                    auto damaged =
+                        jpegres::find_damaged_intervals(flatten(transmitted_payloads), rec.lost);
+                    auto img = jpegres::decode_and_mark(rec.data, damaged);
+                    save_ppm(img, output_path + "_marked.ppm");
+                    std::cout << "Marked image saved to: " << output_path << "_marked.png\n";
+                } catch (const std::exception& e) {
+                    std::cerr << "Could not decode image (header packets lost?): " << e.what()
+                              << "\n";
+                }
             }
         }
     }
 };
 
+/**
+ * @brief Replays a previously recorded test
+ *
+ * @param recording_dir the directory of the recorded bit-file with IQ-samples, payloads.bin and
+ * metadata.csv
+ * @return 0 if successful
+ */
 inline int run_replay_test(const std::string& recording_dir) {
     TestConfig replay_config = load_metadata(recording_dir);
 
@@ -622,32 +743,32 @@ inline int run_replay_test(const std::string& recording_dir) {
 enum class Node { TX, RX, TXRX };
 
 inline void print_option(const std::string& option, const std::string& description) {
-    std::cout << "  " << std::left << std::setw(25) << option << description << '\n';
+    std::cout << "  " << std::left << std::setw(25) << option << "\t" << description << '\n';
 }
 
 inline void print_options(Node node) {
     switch (node) {
     case Node::TX:
         std::cout << "Usage: ./transmitter --tx-serial <TX_SERIAL> "
-                     "--tx-channels <number> --input <number/filepath>\n";
+                     "--tx-channels <NUMBER> --input <FILEPATH or NUMBER>\n";
         break;
 
     case Node::RX:
         std::cout << "Usage: ./receiver --rx-serial <RX_SERIAL> "
-                     "--rx-channels <number> --tx_channels <1 or 2> --label <text> --input <number "
-                     "of packets>\n";
+                     "--rx-channels <NUMBER> --tx_channels <1 or 2> --label <TEXT> --input <NUMBER "
+                     ">\n";
         break;
 
     case Node::TXRX:
         std::cout << "Usage normal run: ./txrx --tx-serial <TX_SERIAL> --tx_channels <1 or 2>"
-                     "--rx-serial <RX_SERIAL> --rx_channels <1 or 2> --label <text> "
-                     "--input <number/filepath>"
+                     "--rx-serial <RX_SERIAL> --rx_channels <1 or 2> --label <TEXT> "
+                     "--input <FILEPATH or NUMBER>"
                   << std::endl;
         std::cout << "Usage recording run: ./txrx --tx-serial <TX_SERIAL> --tx_channels <1 or 2>"
-                     "--rx-serial <RX_SERIAL> --rx_channels <1 or 2> --label <text> "
-                     "--input <number/filepath> --record"
+                     "--rx-serial <RX_SERIAL> --rx_channels <1 or 2> --label <TEXT> "
+                     "--input <FILEPATH or NUMBER> --record"
                   << std::endl;
-        std::cout << "Usage replay run: ./txrx --replay <filepath> " << std::endl;
+        std::cout << "Usage replay run: ./txrx --replay <FILEPATH> " << std::endl;
         break;
     }
 
@@ -655,47 +776,50 @@ inline void print_options(Node node) {
 
     switch (node) {
     case Node::TX:
-        print_option("--tx-serial <SERIAL>", "Specify the serial number of the TX SDR");
-        print_option(
-            "--tx-channels <number>",
-            "Number of TX channels, 1 channel = TX/RX A and 2 channels = TX/RX A & TX/RX B");
-        print_option("--input <filepath or number of packets>",
-                     "The input file to transmit or the number of packets sent from the synthetic "
-                     "counter data)");
+        print_option("--tx-serial <SERIAL>",
+                     "Specify the serial number of the TX SDR (default: 3199E7)");
+        print_option("--tx-channels <NUMBER> ", "Number of TX channels, 1 channel = TX/RX A and 2 "
+                                                "channels = TX/RX A & TX/RX B (default: 2)");
+        print_option("--input <FILEPATH or NUMBER>",
+                     "The filepath to the input file to transmit (.txt or .jpeg/.jpg) or the "
+                     "number of packets sent from a synthetic counter as data");
         break;
 
     case Node::RX:
-        print_option("--rx-serial <SERIAL>", "Specify the serial number of the RX SDR");
-        print_option("--rx-channels <number>",
-                     "Number of RX channels, 1 channel = RX2 A and 2 channels = RX2 A & RX2 B");
-        print_option("--tx-channels <number>",
-                     "Number of TX channels (only for logging siso, simo, mimo)");
-        print_option("--label <text>", "Experiment name stored in every CSV row");
-        print_option("--input <number of packets>",
-                     "The number of packets transmited, will decide capture time");
-        // print_option("--packets <number>", "Number of packets for synthetic input"); //TODO: RX
-        // needs packets to know how long it should listen for
+        print_option("--rx-serial <SERIAL>",
+                     "Specify the serial number of the RX SDR (default: 3199F0)");
+        print_option(
+            "--rx-channels <NUMBER>",
+            "Number of RX channels, 1 channel = RX2 A and 2 channels = RX2 A & RX2 B (default: 2)");
+        print_option("--tx-channels <NUMBER> ",
+                     "Number of TX channels (only for logging siso, simo, mimo) (default: 2)");
+        print_option("--label <TEXT>", "Experiment name stored in every CSV row");
+        print_option("--input <NUMBER>",
+                     "The number of packets transmitted, will decide capture time");
         break;
 
     case Node::TXRX:
         print_option("--loopback", "Run a loopback test without SDR hardware");
         print_option("--loopback-noise", "Run loopback test with added noise");
-        print_option("--replay <filepath>",
-                     "Run a replay test of recorded IQ-samples, without SDR hardware");
-        print_option("--record", "Record raw IQ-samples");
+        print_option("--replay <FILEPATH>", "Run a replay test of recorded IQ-samples, without SDR "
+                                            "hardware, filepath to recording");
+        print_option("--record", "Record raw IQ-samples and save in file (default output directory "
+                                 "is tests/recordings/--label)");
         print_option("--payload-size", "Payload size of each packet (default: 32 bytes)");
-        print_option("--tx-serial <SERIAL>", "Specify the serial number of the TX SDR");
-        print_option("--rx-serial <SERIAL>", "Specify the serial number of the RX SDR");
+        print_option("--tx-serial <SERIAL>",
+                     "Specify the serial number of the TX SDR (default: 3199E7)");
+        print_option("--rx-serial <SERIAL>",
+                     "Specify the serial number of the RX SDR (default: 3199F0)");
+        print_option("--tx-channels <NUMBER> ", "Number of TX channels, 1 channel = TX/RX A and 2 "
+                                                "channels = TX/RX A & TX/RX B (default: 2)");
         print_option(
-            "--tx-channels <number>",
-            "Number of TX channels, 1 channel = TX/RX A and 2 channels = TX/RX A & TX/RX B");
-        print_option("--rx-channels <number>",
-                     "Number of RX channels, 1 channel = RX2 A and 2 channels = RX2 A & RX2 B");
-        print_option("--label <text>", "Experiment name stored in every CSV row");
-        print_option("--input <filepath or number of packets>",
-                     "The input file to transmit or the number of packets sent from the synthetic "
-                     "counter data");
-        print_option("--output <filepath>", "CSV output directory (default: tests/outlog)");
+            "--rx-channels <NUMBER>",
+            "Number of RX channels, 1 channel = RX2 A and 2 channels = RX2 A & RX2 B (default: 2)");
+        print_option("--label <TEXT>", "Experiment name stored in every CSV row");
+        print_option("--input <FILEPATH or NUMBER>",
+                     "The filepath to the input file to transmit (.txt or .jpeg/.jpg) or the "
+                     "number of packets sent from a synthetic counter as data");
+        print_option("--output <FILEPATH>", "Output directory (default: tests/outlog)");
         break;
     }
 
@@ -744,7 +868,6 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
                     std::cerr << "Number of packets must be greater than zero\n";
                     return false;
                 }
-
             } else {
                 options.input_file = input;
                 std::string extension = std::filesystem::path(input).extension().string();
@@ -775,6 +898,10 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
                                                 : (options.rx_channels == 1 ? "miso" : "mimo");
     }
 
+    if (options.record) {
+        options.out_dir = "tests/recordings/" + options.label;
+    }
+
     options.run_id = std::to_string(std::time(nullptr));
 
     return true;
@@ -783,7 +910,7 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
 inline double capture_time(TestConfig& config) {
     const double per_packet_s = (config.LEAD_IN + config.TAIL) / double(SAMPLE_FREQ) +
                                 (MIN_PACKET_SIZE + config.payload_size * 8) / double(SYMBOL_RATE) +
-                                settings::TX_DELAY_MS / 1000.0;
+                                TX_DELAY_MS / 1000.0;
     std::cout << "Capture time: " << config.num_packets * per_packet_s * 2.0 + 2.0 << " s"
               << std::endl;
     return config.num_packets * per_packet_s * 1.6 + 2.0; // margin

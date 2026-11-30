@@ -1,7 +1,6 @@
 #include "pipeline/tx_pipeline.h"
 
 #include "common/config.h"
-#include "common/settings.h"
 #include "phy/filter.h"
 #include "phy/modulator.h"
 #include "common/jpeg.h"
@@ -89,8 +88,8 @@ void TxPipeline::normalize(std::vector<std::complex<float>>& samples) {
     for (auto& sample : samples)
         max_magnitude = std::max(max_magnitude, std::abs(sample));
 
-    if (max_magnitude > settings::TX_MAX_AMPLITUDE) {
-        const float scale = settings::TX_MAX_AMPLITUDE / max_magnitude;
+    if (max_magnitude > TX_MAX_AMPLITUDE) {
+        const float scale = TX_MAX_AMPLITUDE / max_magnitude;
 
         for (auto& sample : samples) {
             sample *= scale;

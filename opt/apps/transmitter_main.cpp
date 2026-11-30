@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(settings::TX_DELAY_MS));
+        std::this_thread::sleep_for(std::chrono::milliseconds(TX_DELAY_MS));
     }
 
     std::cout << "[OK] Transmission complete" << std::endl;

@@ -145,7 +145,9 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
             std::complex<double> sum{};
             for (std::size_t ch = 0; ch < filtered.size(); ++ch) {
                 sum += std::conj(detection.g[ch]) *
-                       std::complex<float>(filtered[ch][detection.offset + n]);
+                       std::complex<double>(filtered[ch][detection.offset + n]);
+                // sum += std::conj(detection.g[ch]) *
+                //        std::complex<float>(filtered[ch][detection.offset + n]);
             }
             const double ph = 2.0 * M_PI * detection.cfo_hz * static_cast<double>(n) / SAMPLE_FREQ;
             combined[n] = std::complex<float>(sum * std::polar(1.0, -ph) / gain_norm);

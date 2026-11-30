@@ -1,5 +1,4 @@
 // #include "common/config.h"
-#include "common/settings.h"
 // #include "mac/packet.h"
 #include "mac/preamble.h"
 // #include "pipeline/rx_pipeline.h"
@@ -203,7 +202,7 @@ int main(int argc, char** argv) {
     std::thread rx_thread([&]() {
         while (std::chrono::steady_clock::now() - start < capture_duration) {
 
-            auto chunk = rx->receive(settings::RX_CHUNK_SIZE);
+            auto chunk = rx->receive(RX_CHUNK_SIZE);
 
             for (std::size_t ch = 0; ch < chunk.samples.size(); ++ch) {
                 captured_samples[ch].insert(captured_samples[ch].end(), chunk.samples[ch].begin(),
@@ -247,7 +246,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(settings::TX_DELAY_MS));
+        std::this_thread::sleep_for(std::chrono::milliseconds(TX_DELAY_MS));
     }
 
     std::cout << "[OK] Transmission complete" << std::endl;
@@ -262,25 +261,24 @@ int main(int argc, char** argv) {
     std::cout << "[OK] RX capture complete" << std::endl;
 
     if (config.record) { // Recording
-        std::string recording_dir = "tests/recordings/" + config.label;
-        std::filesystem::create_directories(recording_dir);
+        std::filesystem::create_directories(config.out_dir);
 
         // RX samples
         for (std::size_t ch = 0; ch < captured_samples.size(); ++ch) {
-            std::string filename = recording_dir + "/rx" + std::to_string(ch) + ".iq";
+            std::string filename = config.out_dir + "/rx" + std::to_string(ch) + ".iq";
             iq_recording::save_channel(captured_samples[ch], filename);
             std::cout << "Saved RX channel " << ch << ": " << captured_samples[ch].size()
                       << " samples\n";
         }
 
         // Payload
-        std::string payload_filename = recording_dir + "/payloads.bin";
+        std::string payload_filename = config.out_dir + "/payloads.bin";
         iq_recording::save_payloads(transmitted_payloads, payload_filename);
 
         // Config
-        save_metadata(config, recording_dir);
+        save_metadata(config, config.out_dir);
 
-        std::cout << "[OK] Recording saved to: " << recording_dir << std::endl;
+        std::cout << "[OK] Recording saved to: " << config.out_dir << std::endl;
     }
 
     if (config.mode == "siso") {

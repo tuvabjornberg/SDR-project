@@ -26,7 +26,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD"
 endif()
 
 find_package(UHD 4.9.0 REQUIRED)
-find_package(JPEG REQUIRED)
+find_package(JPEG QUIET)
+
+if(NOT JPEG_FOUND)
+    message(FATAL_ERROR
+        "JPEG development library not found!\n"
+        "Ubuntu/Debian: sudo apt install libjpeg-dev\n"
+        "Fedora: sudo dnf install libjpeg-turbo-devel"
+    )
+endif()
 
 include(UHDMinDepVersions)
 
