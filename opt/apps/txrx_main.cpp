@@ -59,14 +59,19 @@ SdrDevices initialize_sdrs(const TestConfig& options, std::size_t num_tx_channel
 }
 
 int run_loopback_test(const TestConfig& config, bool use_noise) {
-    constexpr std::size_t LEAD_IN = 2400;
-    constexpr std::size_t TAIL = 400;
-    constexpr std::size_t PACKET_GAP = 2400;
+    const std::size_t message2_packets =
+        config.mu
+            ? config.num_packets + 5
+            : config.num_packets; // TODO: only set to have a different size between the messages
 
-    TxPipeline tx_pipeline;
+    constexpr std::size_t PACKET_GAP = 10000;
+    constexpr std::size_t PREAMBLE_GUARD =
+        PREAMBLE_SAMPLES + (FILTER_SPAN * SAMPLES_PER_SYMBOL) / 2;
 
-    std::vector<std::vector<uint8_t>> transmitted_payloads;
-    std::vector<std::complex<float>> tx_samples;
+    TxPipeline tx_pipeline1, tx_pipeline2;
+
+    std::vector<std::vector<std::vector<uint8_t>>> message(2);
+    std::vector<std::vector<std::complex<float>>> tx_samples(config.tx_channels);
 
     const std::vector<std::optional<double>> SNR_DB = {
         std::nullopt, // 0: no noise
@@ -76,57 +81,104 @@ int run_loopback_test(const TestConfig& config, bool use_noise) {
         -18.0         // 4: heavy
     };
 
+    message[0].reserve(config.num_packets);
     for (std::size_t i = 0; i < config.num_packets; ++i) {
-        auto payload = make_test_payload(i, config.payload_size);
-        transmitted_payloads.push_back(payload);
-
-        auto packet_samples = tx_pipeline.generate_samples(payload);
-
-        if (packet_samples.empty()) {
-            std::cerr << "TX generated no samples\n";
-            return 1;
+        message[0].push_back(make_test_payload(i, config.payload_size));
+    }
+    if (config.mu) {
+        message[1].reserve(message2_packets);
+        for (std::size_t i = 0; i < message2_packets; ++i) {
+            message[1].push_back(make_test_payload_backwards(i, config.payload_size));
         }
-
-        if (i == 0) {
-            tx_samples.insert(tx_samples.end(), LEAD_IN, std::complex<float>{0.f, 0.f});
-        } else {
-            tx_samples.insert(tx_samples.end(), PACKET_GAP, std::complex<float>{0.f, 0.f});
-        }
-
-        if (use_noise) {
-            constexpr std::size_t PREAMBLE_GUARD =
-                PREAMBLE_SAMPLES + (FILTER_SPAN * SAMPLES_PER_SYMBOL) / 2;
-            add_awgn(packet_samples, *SNR_DB[i % SNR_DB.size()], PREAMBLE_GUARD);
-        }
-
-        tx_samples.insert(tx_samples.end(), packet_samples.begin(), packet_samples.end());
     }
 
-    tx_samples.insert(tx_samples.end(), TAIL, std::complex<float>{0.f, 0.f});
+    const auto num_messages = std::max(message[0].size(), message[1].size());
+    for (std::size_t i = 0; i < num_messages; ++i) {
+        if (i < message[0].size()) {
+            auto samples = tx_pipeline1.generate_samples(message[0][i]);
 
-    std::vector<std::vector<std::complex<float>>> captured_samples(2);
+            if (samples.empty()) {
+                std::cerr << "[ERROR] TX generated no samples\n";
+                return 1;
+            }
 
-    captured_samples[0] = tx_samples;
-    captured_samples[1].resize(tx_samples.size(), std::complex<float>{0.f, 0.f});
+            if (i == 0) {
+                tx_samples[0].insert(tx_samples[0].end(), config.LEAD_IN,
+                                     std::complex<float>{0.f, 0.f});
+            } else {
+                tx_samples[0].insert(tx_samples[0].end(), PACKET_GAP,
+                                     std::complex<float>{0.f, 0.f});
+            }
 
-    evaluate(use_noise ? "LOOPBACK WITH NOISE" : "LOOPBACK", true, true, config,
-             transmitted_payloads, captured_samples);
+            if (use_noise) {
+                add_awgn(samples, *SNR_DB[i % SNR_DB.size()], PREAMBLE_GUARD);
+            }
 
-    /* Results for noise should be:
-            Packets transmitted:          50
-            Detected packets:             45
-            Successfully decoded packets: 21
-            Parser failures:              24
-            Packets lost:                 29
-            Packets w. invalid sequence nr: 6
+            tx_samples[0].insert(tx_samples[0].end(), samples.begin(), samples.end());
+        }
 
-            PDR: 42 %
-            PER: 58 %
+        if (config.tx_channels == 2) {
+            if (config.mu) {
+                if (i < message[1].size()) {
+                    auto samples = tx_pipeline2.generate_samples(message[1][i]);
 
-            Total bits compared: 13728
-            Bit errors:          359
-            BER:                 2.61509 %
-    */
+                    if (samples.empty()) {
+                        std::cerr << "[ERROR] TX generated no samples\n";
+                        return 1;
+                    }
+
+                    if (i == 0) {
+                        tx_samples[1].insert(tx_samples[1].end(), config.LEAD_IN,
+                                             std::complex<float>{0.f, 0.f});
+                    } else {
+                        tx_samples[1].insert(tx_samples[1].end(), PACKET_GAP,
+                                             std::complex<float>{0.f, 0.f});
+                    }
+
+                    if (use_noise) {
+                        add_awgn(samples, *SNR_DB[i % SNR_DB.size()], PREAMBLE_GUARD);
+                    }
+
+                    tx_samples[1].insert(tx_samples[1].end(), samples.begin(), samples.end());
+                }
+            } else {
+                tx_samples[1] = tx_samples[0];
+            }
+        }
+    }
+
+    tx_samples[0].insert(tx_samples[0].end(), config.TAIL, std::complex<float>{0.f, 0.f});
+    tx_samples[1].insert(tx_samples[1].end(), config.TAIL, std::complex<float>{0.f, 0.f});
+
+    std::vector<std::vector<std::complex<float>>> captured_samples(config.tx_channels);
+
+    if (config.mu) {
+        const size_t n = std::max(tx_samples[0].size(), tx_samples[1].size());
+        tx_samples[0].resize(n, {});
+        tx_samples[1].resize(n, {});
+        captured_samples[0].assign(n, {});
+        captured_samples[1].assign(n, {});
+        // H = [h00 h01; h10 h11], complex gains
+        const std::complex<float> h00{1.f, 0.f};
+        const std::complex<float> h01{0.3f, 0.f}; // TODO:
+        const std::complex<float> h10{0.2f, 0.f}; // TODO:
+        const std::complex<float> h11{1.f, 0.f};
+        for (size_t k = 0; k < n; ++k) {
+            captured_samples[0][k] = h00 * tx_samples[0][k] + h01 * tx_samples[1][k];
+            captured_samples[1][k] = h10 * tx_samples[0][k] + h11 * tx_samples[1][k];
+        }
+
+        evaluate(use_noise ? "LOOPBACK WITH NOISE M1" : "LOOPBACK M1", true, false, config,
+                 message[0], captured_samples);
+        evaluate(use_noise ? "LOOPBACK WITH NOISE M2" : "LOOPBACK M2", false, true, config,
+                 message[1], captured_samples);
+    } else {
+        captured_samples[0] = tx_samples[0];
+        captured_samples[1] = tx_samples[0];
+
+        evaluate(use_noise ? "LOOPBACK WITH NOISE M1" : "LOOPBACK M1", true, true, config,
+                 message[0], captured_samples);
+    }
 
     return 0;
 }
@@ -172,19 +224,36 @@ int main(int argc, char** argv) {
     std::unique_ptr<Transmitter> tx = std::move(sdr_devices.tx);
     std::unique_ptr<Receiver> rx = std::move(sdr_devices.rx);
 
-    TxPipeline tx_pipeline;
-    std::vector<std::vector<uint8_t>> transmitted_payloads;
+    TxPipeline tx_pipeline1, tx_pipeline2;
+    std::vector<std::vector<std::vector<uint8_t>>> message(2);
+
     if (config.input_file.empty()) {
         // Artificial payload
-        transmitted_payloads.reserve(config.num_packets);
+        message[0].reserve(config.num_packets);
         for (std::size_t i = 0; i < config.num_packets; ++i) {
-            transmitted_payloads.push_back(make_test_payload(i, config.payload_size));
+            message[0].push_back(make_test_payload(i, config.payload_size));
+        }
+
+        if (config.tx_channels == 2) {
+            if (config.mu) {
+                message[1].reserve(
+                    config.num_packets +
+                    5); // TODO: only set to have a different size between the messages
+                for (std::size_t i = 0; i < config.num_packets + 5; ++i) {
+                    message[1].push_back(make_test_payload_backwards(i, config.payload_size));
+                }
+            } else {
+                message[1] = message[0];
+            }
         }
     } else {
-        transmitted_payloads = tx_pipeline.file_reader(config.input_file, config.payload_size);
+        message[0] = tx_pipeline1.file_reader(config.input_file, config.payload_size);
         std::cout << "Number of packets generated from " << config.input_file << ": "
-                  << transmitted_payloads.size() << std::endl;
-        config.num_packets = transmitted_payloads.size();
+                  << message[0].size() << std::endl;
+        config.num_packets = message[0].size();
+        if (config.tx_channels == 2) {
+            message[1] = message[0];
+        }
     }
 
     // RX
@@ -215,45 +284,70 @@ int main(int argc, char** argv) {
 
     // TX
     size_t num_sent;
+    size_t total_sent_tx0 = 0;
+    size_t total_sent_tx1 = 0;
+    const auto num_messages = std::max(message[0].size(), message[1].size());
 
     const auto t0 = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < num_messages; ++i) {
+        std::vector<std::complex<float>> samples1;
+        std::vector<std::complex<float>> samples2;
 
-    for (std::size_t i = 0; i < transmitted_payloads.size(); ++i) {
-        auto samples = tx_pipeline.generate_samples(transmitted_payloads[i]);
+        if (i < message[0].size()) {
+            samples1 = tx_pipeline1.generate_samples(message[0][i]);
 
-        if (samples.empty()) {
-            std::cerr << "[ERROR] TX generated no samples\n";
-            return 1;
+            if (samples1.empty()) {
+                std::cerr << "[ERROR] TX generated no samples (M1)\n";
+                return 1;
+            }
+            total_sent_tx0 += samples1.size();
         }
 
-        // Avoid filter transients
-        samples.insert(samples.begin(), config.LEAD_IN, std::complex<float>{0.f, 0.f});
-        samples.insert(samples.end(), config.TAIL, std::complex<float>{0.f, 0.f});
+        if (i < message[1].size()) {
+            samples2 = tx_pipeline2.generate_samples(message[1][i]);
 
-        std::vector<std::vector<std::complex<float>>> tx_samples;
-        tx_samples.resize(config.tx_channels);
+            if (samples2.empty()) {
+                std::cerr << "[ERROR] TX generated no samples (M2)\n";
+                return 1;
+            }
+            total_sent_tx1 += samples2.size();
+        }
 
-        tx_samples[0] = samples;
+        const auto packet_length = std::max(samples1.size(), samples2.size());
+        samples1.resize(packet_length, {});
+        samples2.resize(packet_length, {});
+
+        // padding when uneven length
+        samples1.insert(samples1.begin(), config.LEAD_IN, {});
+        samples1.insert(samples1.end(), config.TAIL, {});
+        samples2.insert(samples2.begin(), config.LEAD_IN, {});
+        samples2.insert(samples2.end(), config.TAIL, {});
+
+        std::vector<std::vector<std::complex<float>>> tx_samples(config.tx_channels);
+
+        tx_samples[0] = std::move(samples1);
         if (config.tx_channels == 2) {
-            tx_samples[1] = samples;
+            tx_samples[1] = config.mu ? std::move(samples2) : tx_samples[0];
         }
 
         num_sent = tx->send(tx_samples);
 
-        if (num_sent != samples.size()) {
-            std::cerr << "[ERROR] Sample count mismatch: expected " << samples.size() << ", sent "
-                      << num_sent << '\n';
+        if (num_sent != tx_samples[0].size()) {
+            std::cerr << "[ERROR] Sample count mismatch: expected " << tx_samples[0].size()
+                      << ", sent " << num_sent << '\n';
             return 1;
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(TX_DELAY_MS));
     }
 
-    std::cout << "[OK] Transmission complete" << std::endl;
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::cout << "[OK] Transmission complete, " << total_sent_tx0 << " (TX0) and " << total_sent_tx1
+              << " (TX1)" << " samples sent" << std::endl;
 
     double tx_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "TX loop took " << tx_s << " s\n";
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     // RX
     rx->stop();
@@ -273,7 +367,7 @@ int main(int argc, char** argv) {
 
         // Payload
         std::string payload_filename = config.out_dir + "/payloads.bin";
-        iq_recording::save_payloads(transmitted_payloads, payload_filename);
+        iq_recording::save_payloads(message[0], payload_filename); // TODO: support for MU
 
         // Config
         save_metadata(config, config.out_dir);
@@ -282,17 +376,23 @@ int main(int argc, char** argv) {
     }
 
     if (config.mode == "siso") {
-        evaluate("RX0 only", true, false, config, transmitted_payloads, captured_samples);
+        evaluate("RX0 only", true, false, config, message[0], captured_samples);
     } else if (config.mode == "simo") {
-        evaluate("RX0 only", true, false, config, transmitted_payloads, captured_samples);
-        evaluate("RX1 only", false, true, config, transmitted_payloads, captured_samples);
-        evaluate("RX0+RX1 (MRC)", true, true, config, transmitted_payloads, captured_samples);
+        evaluate("RX0 only", true, false, config, message[0], captured_samples);
+        evaluate("RX1 only", false, true, config, message[0], captured_samples);
+        evaluate("RX0+RX1 (MRC)", true, true, config, message[0], captured_samples);
     } else if (config.mode == "mimo") {
-        // evaluate("RX0 only", true, false, config, transmitted_payloads, captured_samples);
-        // evaluate("RX1 only", false, true, config, transmitted_payloads, captured_samples);
-        evaluate("RX0+RX1 (MRC)", true, true, config, transmitted_payloads, captured_samples);
+        if (!config.mu) {
+            // evaluate("RX0 only", true, false, config, message[0], captured_samples);
+            // evaluate("RX1 only", false, true, config, message[0], captured_samples);
+            evaluate("RX0+RX1 (MRC)", true, true, config, message[0], captured_samples);
+        } else {
+            evaluate("RX0 MU", true, false, config, message[0], captured_samples);
+            evaluate("RX1 MU", false, true, config, message[1], captured_samples);
+        }
+
     } else if (config.mode == "loopback" || config.mode == "loopback-noise") {
-        evaluate(config.mode.data(), true, true, config, transmitted_payloads, captured_samples);
+        evaluate(config.mode.data(), true, true, config, message[0], captured_samples);
     }
 
     return 0;

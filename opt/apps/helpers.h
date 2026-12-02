@@ -26,6 +26,7 @@ struct TestConfig {
     int packet_interval_ms = 10;
 
     std::string mode;
+    bool mu = false;
     std::size_t tx_channels = 2;
     std::size_t rx_channels = 2;
     bool single_sdr = false;
@@ -107,6 +108,17 @@ inline std::vector<uint8_t> make_test_payload(std::size_t sequence, std::size_t 
 
     for (std::size_t i = 0; i < payload_size; ++i) {
         payload[i] = static_cast<uint8_t>((sequence + i) & 0xFF);
+    }
+
+    return payload;
+}
+
+inline std::vector<uint8_t> make_test_payload_backwards(std::size_t sequence,
+                                                        std::size_t payload_size) {
+    std::vector<uint8_t> payload(payload_size);
+
+    for (std::size_t i = 0; i < payload_size; ++i) {
+        payload[i] = static_cast<uint8_t>((255 - sequence - i) & 0xFF);
     }
 
     return payload;
@@ -573,7 +585,7 @@ inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& c
 
     const auto& rx_stats = rx_pipeline.stats();
 
-    std::cout << name << ": decoded " << received_packets.size() << " / " << config.num_packets
+    std::cout << name << ": decoded " << received_packets.size() << " / " << transmitted_payloads.size()
               << ", parser failures " << rx_stats.parse_failures << std::endl;
 
     std::vector<PacketResult> per_seq(config.num_packets);
@@ -801,15 +813,18 @@ inline void print_options(Node node) {
     case Node::TXRX:
         print_option("--loopback", "Run a loopback test without SDR hardware");
         print_option("--loopback-noise", "Run loopback test with added noise");
+        print_option("--mu",
+                     "Multi-user mode, Base station = TX node, User = RX node, needs 2 SDRs");
         print_option("--replay <FILEPATH>", "Run a replay test of recorded IQ-samples, without SDR "
                                             "hardware, filepath to recording");
         print_option("--record", "Record raw IQ-samples and save in file (default output directory "
                                  "is tests/recordings/--label)");
         print_option("--payload-size", "Payload size of each packet (default: 32 bytes)");
-        print_option("--tx-serial <SERIAL>",
-                     "Specify the serial number of the TX SDR (default: 3199E7)");
-        print_option("--rx-serial <SERIAL>",
-                     "Specify the serial number of the RX SDR (default: 3199F0)");
+        print_option("--tx-serial <SERIAL>", "Specify the serial number of the TX (or base station "
+                                             "if mu mode) SDR (default: 3199E7)");
+        print_option(
+            "--rx-serial <SERIAL>",
+            "Specify the serial number of the RX (or user if mu mode) SDR (default: 3199F0)");
         print_option("--tx-channels <NUMBER> ", "Number of TX channels, 1 channel = TX/RX A and 2 "
                                                 "channels = TX/RX A & TX/RX B (default: 2)");
         print_option(
@@ -817,7 +832,8 @@ inline void print_options(Node node) {
             "Number of RX channels, 1 channel = RX2 A and 2 channels = RX2 A & RX2 B (default: 2)");
         print_option("--label <TEXT>", "Experiment name stored in every CSV row");
         print_option("--input <FILEPATH or NUMBER>",
-                     "The filepath to the input file to transmit (.txt or .jpeg/.jpg) or the "
+                     "The filepath to the input file to transmit (.txt or .jpeg/.jpg) (not "
+                     "available for mu mode) or the "
                      "number of packets sent from a synthetic counter as data");
         print_option("--output <FILEPATH>", "Output directory (default: tests/outlog)");
         break;
@@ -840,6 +856,8 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
             options.mode = "loopback";
         } else if (arg == "--loopback-noise") {
             options.mode = "loopback-noise";
+        } else if (arg == "--mu") {
+            options.mu = true;
         } else if (arg == "--replay" && i + 1 < argc) {
             options.replay_file = argv[++i];
         } else if (arg == "--record") {
@@ -886,12 +904,30 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
         }
     }
 
+    if (options.mu) {
+        if (options.tx_serial == options.rx_serial) {
+            std::cerr
+                << "For MU mode, Base station (TX) serial and User (RX) serial must be different"
+                << std::endl;
+            return false;
+        }
+        if (!options.replay_file.empty()) {
+            std::cerr << "For MU mode, replaying is not yet supported" << std::endl;
+            return false;
+        }
+        if (options.tx_channels != 2 || options.rx_channels != 2) {
+            std::cerr << "For MU mode, both Base station (TX) and User (RX) must havve 2 channels "
+                         "each, overriding user input"
+                      << std::endl;
+            options.tx_channels = 2;
+            options.rx_channels = 2;
+        }
+    }
+
     if (options.mode != "loopback" && options.mode != "loopback-noise" &&
         options.replay_file.empty()) {
         if (options.tx_serial == options.rx_serial) {
             options.single_sdr = true;
-        } else {
-            options.single_sdr = false;
         }
 
         options.mode = options.tx_channels == 1 ? (options.rx_channels == 1 ? "siso" : "simo")
@@ -911,7 +947,7 @@ inline double capture_time(TestConfig& config) {
     const double per_packet_s = (config.LEAD_IN + config.TAIL) / double(SAMPLE_FREQ) +
                                 (MIN_PACKET_SIZE + config.payload_size * 8) / double(SYMBOL_RATE) +
                                 TX_DELAY_MS / 1000.0;
-    std::cout << "Capture time: " << config.num_packets * per_packet_s * 2.0 + 2.0 << " s"
+    std::cout << "Capture time: " << config.num_packets * per_packet_s * 2.8 + 2.0 << " s"
               << std::endl;
-    return config.num_packets * per_packet_s * 1.6 + 2.0; // margin
+    return config.num_packets * per_packet_s * 2.8 + 2.0; // margin
 }

@@ -1,9 +1,10 @@
 #include "pipeline/tx_pipeline.h"
 
 #include "common/config.h"
+#include "common/jpeg.h"
 #include "phy/filter.h"
 #include "phy/modulator.h"
-#include "common/jpeg.h"
+// #include "pipeline/rx_pipeline.h"
 
 #include <bitset>
 #include <cstdint>

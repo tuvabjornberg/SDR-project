@@ -65,15 +65,15 @@ PacketStruct Packet::build(const std::vector<uint8_t>& data, uint8_t flags, uint
 std::vector<uint8_t> Packet::packet_to_bits(const PacketStruct& packet) {
     std::vector<uint8_t> bits;
 
-    for (int i = 31; i >= 0; --i) {
+    for (int i = PREAMBLE_SIZE - 1; i >= 0; --i) {
         bits.push_back((packet.preamble >> i) & 1);
     }
 
-    for (int i = 15; i >= 0; --i) {
+    for (int i = HEADER_SIZE / 2 - 1; i >= 0; --i) {
         bits.push_back((packet.header.sequence >> i) & 1);
     }
 
-    for (int i = 15; i >= 0; --i) {
+    for (int i = HEADER_SIZE / 2 - 1; i >= 0; --i) {
         bits.push_back((packet.header.length_flags >> i) & 1);
     }
 
@@ -86,9 +86,6 @@ std::vector<uint8_t> Packet::packet_to_bits(const PacketStruct& packet) {
     for (int i = 31; i >= 0; --i) {
         bits.push_back((packet.checksum >> i) & 1);
     }
-
-    // whiten(bits, PREAMBLE_SIZE);
-
     return bits;
 }
 
