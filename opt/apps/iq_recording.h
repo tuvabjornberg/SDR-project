@@ -62,20 +62,13 @@ inline std::vector<std::complex<float>> load_channel(const std::string& filename
     if (!file || count > file_size_limit())
         throw std::runtime_error("Invalid IQ sample count");
 
-    std::vector<std::complex<float>> samples;
-    samples.reserve(static_cast<std::size_t>(count));
+    std::vector<std::complex<float>> samples(static_cast<std::size_t>(count));
 
-    for (uint64_t i = 0; i < count; ++i) {
-        float real, imag;
+    file.read(reinterpret_cast<char*>(samples.data()),
+              static_cast<std::streamsize>(count * sizeof(std::complex<float>)));
 
-        file.read(reinterpret_cast<char*>(&real), sizeof(real));
-        file.read(reinterpret_cast<char*>(&imag), sizeof(imag));
-
-        if (!file)
-            throw std::runtime_error("Truncated IQ file: " + filename);
-
-        samples.emplace_back(real, imag);
-    }
+    if (!file || file.gcount() != static_cast<std::streamsize>(count * sizeof(std::complex<float>)))
+        throw std::runtime_error("Truncated IQ file: " + filename);
 
     return samples;
 }

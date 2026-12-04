@@ -41,8 +41,45 @@ std::vector<uint8_t> RxPipeline::packet_to_msg(std::vector<PacketStruct> receive
     return received_message;
 }
 
-std::vector<PacketStruct>
-RxPipeline::decode_packets(std::vector<std::vector<std::complex<float>>>& captured_samples) {
+bool RxPipeline::zf_detect(const std::vector<std::vector<std::complex<float>>>& rx,
+                           std::vector<std::vector<std::complex<float>>>& separated,
+                           const std::array<std::array<std::complex<float>, 2>, 2>& H) {
+    if (rx.size() < 2 || rx[0].size() != rx[1].size()) {
+        return false;
+    }
+
+    const std::complex<float> determinant = H[0][0] * H[1][1] - H[0][1] * H[1][0];
+
+    if (std::abs(determinant) < 1e-6f) {
+        std::cerr << "[ERROR] Singular channel matrix\n";
+        return false;
+    }
+
+    const std::complex<float> inv_det = std::complex<float>{1.f, 0.f} / determinant;
+
+    const std::complex<float> h00 = H[1][1] * inv_det;
+    const std::complex<float> h01 = -H[0][1] * inv_det;
+    const std::complex<float> h10 = -H[1][0] * inv_det;
+    const std::complex<float> h11 = H[0][0] * inv_det;
+
+    const std::size_t n = rx[0].size();
+
+    separated.resize(2);
+    separated[0].resize(n);
+    separated[1].resize(n);
+
+    for (std::size_t k = 0; k < n; ++k) {
+        separated[0][k] = h00 * rx[0][k] + h01 * rx[1][k];
+
+        separated[1][k] = h10 * rx[0][k] + h11 * rx[1][k];
+    }
+
+    return true;
+}
+
+std::vector<std::vector<PacketStruct>>
+RxPipeline::decode_packets(std::vector<std::vector<std::complex<float>>>& captured_samples,
+                           bool mu) {
     auto start = std::chrono::steady_clock::now();
     Synchronizer synchronizer(captured_samples.size());
 
@@ -79,23 +116,61 @@ RxPipeline::decode_packets(std::vector<std::vector<std::complex<float>>>& captur
         m_stats.timings.rrc_filter_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
     }
 
-    auto t3 = std::chrono::steady_clock::now();
-    const auto detections = synchronizer.process(filtered);
-    auto t4 = std::chrono::steady_clock::now();
-    m_stats.timings.synchronization_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
+    // ZF HERE
 
-    if (detections.empty()) {
-        std::cerr << "[RX] FAIL: No preamble detected\n";
+    std::vector<std::vector<PacketStruct>> received_packets;
+    const std::size_t num_streams = mu ? 2 : 1;
+    m_rejected.assign(num_streams, {});
+    m_detected.assign(num_streams, 0);
+
+    if (mu) {
+        received_packets.resize(2);
+        using cf = std::complex<float>;
+        // std::array<std::array<cf, 2>, 2> H{
+        //     {{cf{1.0f, 0.0f}, cf{0.3f, 0.0f}}, {cf{0.2f, 0.0f}, cf{1.0f, 0.0f}}}}; //TODO: should
+        //     not be hardcoded, instead estimated
+        std::array<std::array<cf, 2>, 2> H{
+            {{
+                 cf{0.8f, 0.6f},                                  // h00 = 1.0 * e^(j·0.644)
+                 std::polar(0.3f, static_cast<float>(M_PI / 3.0)) // h01 = 0.3 * e^(jπ/3)
+             },
+             {
+                 std::polar(0.2f, static_cast<float>(-M_PI / 4.0)), // h10 = 0.2 * e^(-jπ/4)
+                 std::polar(1.0f, static_cast<float>(M_PI / 6.0))   // h11 = 1.0 * e^(jπ/6)
+             }}};
+
+        std::vector<std::vector<std::complex<float>>> separated;
+
+        if (!zf_detect(filtered, separated, H)) {
+            // return {};
+            return received_packets;
+        }
+
+        for (size_t i = 0; i < received_packets.size(); i++) {
+            received_packets[i] = decode_single_stream(separated[i], i);
+        }
+    } else {
+        auto t3 = std::chrono::steady_clock::now();
+        const auto detections = synchronizer.process(filtered);
+        auto t4 = std::chrono::steady_clock::now();
+        m_stats.timings.synchronization_ms =
+            std::chrono::duration<double, std::milli>(t4 - t3).count();
+
+        if (detections.empty()) {
+            std::cerr << "[RX] FAIL: No preamble detected\n";
+        }
+        m_stats.preambles_detected = detections.size();
+        std::cout << "[RX] Preambles detected: " << detections.size() << '\n';
+
+        received_packets.push_back(demod_parse(filtered, detections, 0));
     }
-    m_stats.preambles_detected = detections.size();
-    std::cout << "[RX] Preambles detected: " << detections.size() << '\n';
 
-    std::vector<PacketStruct> received_packets = demod_parse(filtered, detections);
-
-    std::sort(received_packets.begin(), received_packets.end(),
-              [](const PacketStruct& a, const PacketStruct& b) {
-                  return a.header.sequence < b.header.sequence;
-              });
+    for (size_t i = 0; i < received_packets.size(); i++) {
+        std::sort(received_packets[i].begin(), received_packets[i].end(),
+                  [](const PacketStruct& a, const PacketStruct& b) {
+                      return a.header.sequence < b.header.sequence;
+                  });
+    }
 
     auto end = std::chrono::steady_clock::now();
     m_stats.timings.total_ms = std::chrono::duration<double, std::milli>(end - start).count();
@@ -104,7 +179,7 @@ RxPipeline::decode_packets(std::vector<std::vector<std::complex<float>>>& captur
 
 std::vector<PacketStruct>
 RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
-                        const std::vector<Detection>& detections) {
+                        const std::vector<Detection>& detections, std::size_t stream) {
     Packet builder;
     Demodulator demodulator;
     std::vector<PacketStruct> received_packets;
@@ -112,6 +187,8 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
     if (filtered.empty()) {
         return received_packets;
     }
+
+    m_detected[stream] += detections.size();
 
     std::size_t n_samples = filtered[0].size();
     for (const auto& channel : filtered) {
@@ -165,7 +242,7 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
             m_stats.packets_decoded++;
         } else {
             ++m_stats.parse_failures;
-            m_rejected.push_back(*parsed_packet);
+            m_rejected[stream].push_back(*parsed_packet);
             continue;
         }
 
@@ -177,4 +254,27 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
     }
 
     return received_packets;
+}
+
+std::vector<PacketStruct>
+RxPipeline::decode_single_stream(const std::vector<std::complex<float>>& samples,
+                                 std::size_t stream) {
+    std::vector<std::vector<std::complex<float>>> input(1);
+    input[0] = samples;
+
+    Synchronizer synchronizer(1);
+
+    auto t3 = std::chrono::steady_clock::now();
+    const auto detections = synchronizer.process(input);
+    auto t4 = std::chrono::steady_clock::now();
+    m_stats.timings.synchronization_ms +=
+        std::chrono::duration<double, std::milli>(t4 - t3).count();
+
+    if (detections.empty()) {
+        std::cerr << "[RX] FAIL: No preamble detected\n";
+    }
+    m_stats.preambles_detected += detections.size();
+    std::cout << "[RX] Preambles detected: " << detections.size() << '\n';
+
+    return demod_parse(input, detections, stream);
 }

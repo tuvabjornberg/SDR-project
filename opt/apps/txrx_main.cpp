@@ -159,25 +159,24 @@ int run_loopback_test(const TestConfig& config, bool use_noise) {
         captured_samples[0].assign(n, {});
         captured_samples[1].assign(n, {});
         // H = [h00 h01; h10 h11], complex gains
-        const std::complex<float> h00{1.f, 0.f};
-        const std::complex<float> h01{0.3f, 0.f}; // TODO:
-        const std::complex<float> h10{0.2f, 0.f}; // TODO:
-        const std::complex<float> h11{1.f, 0.f};
+        const std::complex<float> h00{0.8f, 0.6f};                           // TODO:
+        const std::complex<float> h01{std::polar(0.3f, float(M_PI / 3.0))};  // TODO:
+        const std::complex<float> h10{std::polar(0.2f, float(-M_PI / 4.0))}; // TODO:
+        const std::complex<float> h11{std::polar(1.0f, float(M_PI / 6.0))};  // TODO:
+
         for (size_t k = 0; k < n; ++k) {
             captured_samples[0][k] = h00 * tx_samples[0][k] + h01 * tx_samples[1][k];
             captured_samples[1][k] = h10 * tx_samples[0][k] + h11 * tx_samples[1][k];
         }
 
-        evaluate(use_noise ? "LOOPBACK WITH NOISE M1" : "LOOPBACK M1", true, false, config,
-                 message[0], captured_samples);
-        evaluate(use_noise ? "LOOPBACK WITH NOISE M2" : "LOOPBACK M2", false, true, config,
-                 message[1], captured_samples);
+        evaluate(use_noise ? "MU: LOOPBACK WITH NOISE" : "MU: LOOPBACK", true, true, config,
+                 message, captured_samples);
     } else {
         captured_samples[0] = tx_samples[0];
         captured_samples[1] = tx_samples[0];
 
-        evaluate(use_noise ? "LOOPBACK WITH NOISE M1" : "LOOPBACK M1", true, true, config,
-                 message[0], captured_samples);
+        evaluate(use_noise ? "LOOPBACK WITH NOISE" : "LOOPBACK", true, true, config, message,
+                 captured_samples);
     }
 
     return 0;
@@ -366,8 +365,9 @@ int main(int argc, char** argv) {
         }
 
         // Payload
-        std::string payload_filename = config.out_dir + "/payloads.bin";
-        iq_recording::save_payloads(message[0], payload_filename); // TODO: support for MU
+        iq_recording::save_payloads(message[0], config.out_dir + "/payloads.bin");
+        if (config.mu)
+            iq_recording::save_payloads(message[1], config.out_dir + "/payloads1.bin");
 
         // Config
         save_metadata(config, config.out_dir);
@@ -376,23 +376,24 @@ int main(int argc, char** argv) {
     }
 
     if (config.mode == "siso") {
-        evaluate("RX0 only", true, false, config, message[0], captured_samples);
+        evaluate("RX0 only", true, false, config, message, captured_samples);
     } else if (config.mode == "simo") {
-        evaluate("RX0 only", true, false, config, message[0], captured_samples);
-        evaluate("RX1 only", false, true, config, message[0], captured_samples);
-        evaluate("RX0+RX1 (MRC)", true, true, config, message[0], captured_samples);
+        evaluate("RX0 only", true, false, config, message, captured_samples);
+        evaluate("RX1 only", false, true, config, message, captured_samples);
+        evaluate("RX0+RX1 (MRC)", true, true, config, message, captured_samples);
     } else if (config.mode == "mimo") {
-        if (!config.mu) {
+        if (config.mu) {
+            // evaluate("RX0 MU", true, false, config, message, captured_samples);
+            // evaluate("RX1 MU", false, true, config, message, captured_samples);
+            evaluate("ZF", true, true, config, message, captured_samples);
+        } else {
             // evaluate("RX0 only", true, false, config, message[0], captured_samples);
             // evaluate("RX1 only", false, true, config, message[0], captured_samples);
-            evaluate("RX0+RX1 (MRC)", true, true, config, message[0], captured_samples);
-        } else {
-            evaluate("RX0 MU", true, false, config, message[0], captured_samples);
-            evaluate("RX1 MU", false, true, config, message[1], captured_samples);
+            evaluate("RX0+RX1 (MRC)", true, true, config, message, captured_samples);
         }
 
     } else if (config.mode == "loopback" || config.mode == "loopback-noise") {
-        evaluate(config.mode.data(), true, true, config, message[0], captured_samples);
+        evaluate(config.mode.data(), true, true, config, message, captured_samples);
     }
 
     return 0;

@@ -256,6 +256,7 @@ inline void save_metadata(const TestConfig& config, const std::string& out_dir) 
     file << "label," << config.label << '\n';
     file << "run_id," << config.run_id << '\n';
     file << "mode," << config.mode << '\n';
+    file << "mu," << config.mu << '\n';
 
     file << "tx_channels," << config.tx_channels << '\n';
     file << "rx_channels," << config.rx_channels << '\n';
@@ -325,6 +326,7 @@ inline TestConfig load_metadata(const std::string& input_dir) {
     config.label = get("label");
     config.run_id = get("run_id");
     config.mode = get("mode");
+    config.mu = std::stoi(get("mu")) != 0;
 
     config.tx_channels = std::stoull(get("tx_channels"));
     config.rx_channels = std::stoull(get("rx_channels"));
@@ -559,153 +561,182 @@ inline bool better(const PacketResult& a, const PacketResult& b) {
  * @param captured_samples the complex samples received from the receiver
  */
 inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& config,
-                     const std::vector<std::vector<uint8_t>>& transmitted_payloads,
+                     const std::vector<std::vector<std::vector<uint8_t>>>& messages,
                      const std::vector<std::vector<std::complex<float>>>& captured_samples) {
     auto in = captured_samples;
 
-    if (use0 && in.size() >= 1) {
-    } else if (!in.empty()) {
-        std::fill(in[0].begin(), in[0].end(), std::complex<float>{});
-    }
-
-    if (use1 && in.size() >= 2) {
-    } else if (in.size() >= 2) {
-        std::fill(in[1].begin(), in[1].end(), std::complex<float>{});
+    // channel masking
+    if (!config.mu) {
+        if (!(use0 && in.size() >= 1) && !in.empty())
+            std::fill(in[0].begin(), in[0].end(), std::complex<float>{});
+        if (!(use1 && in.size() >= 2) && in.size() >= 2)
+            std::fill(in[1].begin(), in[1].end(), std::complex<float>{});
     }
 
     RxPipeline rx_pipeline;
 
     std::cout << "Decoding packets started" << std::endl;
-    auto received_packets = rx_pipeline.decode_packets(in);
-    auto rejected_packets = rx_pipeline.rejected();
+    const auto received_packets = rx_pipeline.decode_packets(in, config.mu);
+    const auto& rejected_packets = rx_pipeline.rejected();
+    const auto& detected_per_user = rx_pipeline.detected();
     std::cout << "Finished decoding, starting comparison" << std::endl;
-
-    auto all_packets = received_packets;
-    all_packets.insert(all_packets.end(), rejected_packets.begin(), rejected_packets.end());
 
     const auto& rx_stats = rx_pipeline.stats();
 
-    std::cout << name << ": decoded " << received_packets.size() << " / " << transmitted_payloads.size()
-              << ", parser failures " << rx_stats.parse_failures << std::endl;
-
-    std::vector<PacketResult> per_seq(config.num_packets);
-    for (std::size_t s = 0; s < per_seq.size(); ++s) {
-        per_seq[s].sequence = s;
+    if (received_packets.empty()) {
+        std::cerr << "[EVAL] decode_packets returned no streams\n";
+        return;
     }
 
-    Packet builder;
-    int invalid_seq = 0;
-
-    for (const auto& packet : all_packets) {
-        const std::size_t sequence = packet.header.sequence;
-
-        if (sequence >= transmitted_payloads.size() || sequence >= per_seq.size()) {
-            ++invalid_seq;
-            continue;
-        }
-
-        const auto original =
-            builder.build(transmitted_payloads[sequence], 0, static_cast<uint16_t>(sequence));
-        PacketResult r = compare_packets(original, packet);
-        if (r.bit_errors != 0) {
-            std::cout << " -> MISMATCH for packet " << sequence << ", valid: " << packet.valid
-                      << "\n total bit errors: " << r.bit_errors << " of " << r.packet_bits
-                      << "\n preamble: " << r.preamble_errors << ", seq: " << r.seq_errors
-                      << ", length: " << r.length_errors << ", payload: " << r.payload_errors
-                      << ", checksum: " << r.checksum_errors << std::endl;
-        }
-
-        if (!per_seq[sequence].present || better(r, per_seq[sequence]))
-            per_seq[sequence] = std::move(r);
+    const std::size_t num_users = received_packets.size();
+    if (messages.size() < num_users) {
+        std::cerr << "[EVAL] " << num_users << " streams decoded but only " << messages.size()
+                  << " message sets given\n";
+        return;
     }
 
     RunInfo info;
-    info.run = config.run_id;
-    info.label = config.label;
-    info.mode = config.mode;
-    info.variant = name;
-    info.tx_gain = TX_GAIN;
-    info.rx_gain = RX_GAIN;
-    info.sample_rate = SAMPLE_FREQ;
-    info.symbol_rate = SYMBOL_RATE;
-    info.num_packets = config.num_packets;
-    info.payload_bytes = config.payload_size;
-    info.detected = rx_stats.preambles_detected;
-    info.parse_failures = rx_stats.parse_failures;
-    info.invalid_seq = invalid_seq;
-    info.timings.cfo_correction_ms = rx_stats.timings.cfo_correction_ms;
-    info.timings.rrc_filter_ms = rx_stats.timings.rrc_filter_ms;
-    info.timings.synchronization_ms = rx_stats.timings.synchronization_ms;
-    info.timings.demodulation_ms = rx_stats.timings.demodulation_ms;
-    info.timings.parsing_ms = rx_stats.timings.parsing_ms;
-    info.timings.total_ms = rx_stats.timings.total_ms;
 
-    std::string output_dir = config.record ? "tests/recordings/" + config.label : config.out_dir;
-    const RunSummary s = write_results(output_dir, info, per_seq);
+    for (std::size_t u = 0; u < num_users; ++u) {
+        const auto& payloads = messages[u];
+        const std::string variant =
+            config.mu ? std::string(name) + " user " + std::to_string(u) : std::string(name);
 
-    if (config.mode == "siso" || (use0 && use1)) { // SISO or MRC
-        std::cout << "\n========================================\n";
-        std::cout << "TEST RESULTS\n";
-        std::cout << "========================================\n";
+        std::vector<PacketStruct> all_packets = received_packets[u];
+        if (u < rejected_packets.size())
+            all_packets.insert(all_packets.end(), rejected_packets[u].begin(),
+                               rejected_packets[u].end());
 
-        std::cout << "Packets transmitted:                  " << config.num_packets << std::endl;
-        std::cout << "Detected preambles:                   " << rx_stats.preambles_detected
+        const std::size_t parse_failures =
+            u < rejected_packets.size() ? rejected_packets[u].size() : 0;
+        const std::size_t detected = u < detected_per_user.size() ? detected_per_user[u] : 0;
+
+        std::cout << variant << ": decoded " << received_packets[u].size() << " / "
+                  << payloads.size() << ", parser failures "
+                  << (config.mu ? (u < rejected_packets.size() ? rejected_packets[u].size() : 0)
+                                : parse_failures)
                   << std::endl;
-        std::cout << "Successfully decoded packets:         " << s.decoded_valid << std::endl;
-        std::cout << "Parser failures:                      " << rx_stats.parse_failures
-                  << std::endl;
-        std::cout << "Packets lost:                         " << s.lost << std::endl;
-        std::cout << "Packets with invalid sequence:        " << invalid_seq << std::endl;
-        std::cout << "Duplicate sequence (nothing decoded): "
-                  << rx_stats.preambles_detected - s.present - invalid_seq << std::endl;
 
-        std::cout << "\nPDR (checksum ok): " << s.pdr_valid * 100.0 << " %" << std::endl;
-        std::cout << "PDR (bit-exact):   " << s.pdr_exact * 100.0 << " %" << std::endl;
+        std::vector<PacketResult> per_seq(payloads.size());
+        for (std::size_t s = 0; s < per_seq.size(); ++s) {
+            per_seq[s].sequence = s;
+        }
 
-        std::cout << "\nBits compared: " << s.bits_compared << std::endl;
-        std::cout << "Bit errors:    " << s.bit_errors << std::endl;
-        std::cout << "BER:           " << s.ber * 100.0 << " %" << std::endl;
+        Packet builder;
+        int invalid_seq = 0;
 
-        std::cout << "\nTime for CFO correction:   " << info.timings.cfo_correction_ms << " ms"
-                  << std::endl;
-        std::cout << "Time for filter:             " << info.timings.rrc_filter_ms << " ms"
-                  << std::endl;
-        std::cout << "Time for synchronization:    " << info.timings.synchronization_ms << " ms"
-                  << std::endl;
-        std::cout << "Time for demodulation:       " << info.timings.demodulation_ms << " ms"
-                  << std::endl;
-        std::cout << "Time for parsing:            " << info.timings.parsing_ms << " ms"
-                  << std::endl;
-        std::cout << "Total time for decoding:     " << info.timings.total_ms << " ms" << std::endl;
+        for (const auto& packet : all_packets) {
+            const std::size_t sequence = packet.header.sequence;
 
-        std::string extension = std::filesystem::path(config.input_file).extension().string();
-        if (extension == ".jpg" || extension == ".jpeg" || extension == ".txt") {
-            auto rec = reconstruct_file(received_packets, transmitted_payloads);
+            if (sequence >= per_seq.size()) {
+                ++invalid_seq;
+                continue;
+            }
 
-            std::string filename = std::filesystem::path(config.input_file).stem().string();
-            std::string output_path = output_dir + "/" + filename + "_reconstructed";
+            const auto original =
+                builder.build(payloads[sequence], 0, static_cast<uint16_t>(sequence));
+            PacketResult r = compare_packets(original, packet);
+            if (r.bit_errors != 0) {
+                std::cout << " -> MISMATCH for packet " << sequence << ", valid: " << packet.valid
+                          << "\n total bit errors: " << r.bit_errors << " of " << r.packet_bits
+                          << "\n preamble: " << r.preamble_errors << ", seq: " << r.seq_errors
+                          << ", length: " << r.length_errors << ", payload: " << r.payload_errors
+                          << ", checksum: " << r.checksum_errors << std::endl;
+            }
 
-            save_file(rec.data, output_path, output_dir,
-                      extension); // raw, zero-filled (for comparison)
+            if (!per_seq[sequence].present || better(r, per_seq[sequence]))
+                per_seq[sequence] = std::move(r);
+        }
 
-            const std::size_t lost_bytes = std::count(rec.lost.begin(), rec.lost.end(), uint8_t{1});
-            std::cout << "Lost bytes: " << lost_bytes << " / " << rec.data.size() << "\n";
+        info.run = config.run_id;
+        info.label = config.label;
+        info.mode = config.mode;
+        info.variant = variant;
+        info.tx_gain = TX_GAIN;
+        info.rx_gain = RX_GAIN;
+        info.sample_rate = SAMPLE_FREQ;
+        info.symbol_rate = SYMBOL_RATE;
+        info.num_packets = payloads.size();
+        info.payload_bytes = config.payload_size;
+        info.detected = detected;
+        info.parse_failures = config.mu
+                                  ? (u < rejected_packets.size() ? rejected_packets[u].size() : 0)
+                                  : parse_failures;
+        info.invalid_seq = invalid_seq;
 
-            if (extension == ".jpg" || extension == ".jpeg") {
-                try {
-                    auto damaged =
-                        jpegres::find_damaged_intervals(flatten(transmitted_payloads), rec.lost);
-                    auto img = jpegres::decode_and_mark(rec.data, damaged);
-                    save_ppm(img, output_path + "_marked.ppm");
-                    std::cout << "Marked image saved to: " << output_path << "_marked.png\n";
-                } catch (const std::exception& e) {
-                    std::cerr << "Could not decode image (header packets lost?): " << e.what()
-                              << "\n";
+        std::string output_dir =
+            config.record ? "tests/recordings/" + config.label : config.out_dir;
+        const RunSummary s = write_results(output_dir, info, per_seq);
+
+        if (config.mode == "siso" || config.mu || (use0 && use1)) { // SISO, ZF or MRC
+            std::cout << "\n========================================\n";
+            std::cout << "TEST RESULTS" << (config.mu ? " (user " + std::to_string(u) + ")" : "")
+                      << "\n========================================\n";
+
+            std::cout << "Packets transmitted:                  " << payloads.size() << std::endl;
+            std::cout << "Detected preambles:                   " << detected << std::endl;
+            std::cout << "Successfully decoded packets:         " << s.decoded_valid << std::endl;
+            std::cout << "Parser failures:                      " << parse_failures << std::endl;
+            std::cout << "Packets lost:                         " << s.lost << std::endl;
+            std::cout << "Packets with invalid sequence:        " << invalid_seq << std::endl;
+            std::cout << "Duplicate sequence (nothing decoded): "
+                      << static_cast<long>(detected) - static_cast<long>(s.present) - invalid_seq
+                      << std::endl;
+
+            std::cout << "\nPDR (checksum ok): " << s.pdr_valid * 100.0 << " %" << std::endl;
+            std::cout << "PDR (bit-exact):   " << s.pdr_exact * 100.0 << " %" << std::endl;
+
+            std::cout << "\nBits compared: " << s.bits_compared << std::endl;
+            std::cout << "Bit errors:    " << s.bit_errors << std::endl;
+            std::cout << "BER:           " << s.ber * 100.0 << " %\n" << std::endl;
+
+            // MU not supperted yet
+            const std::string extension =
+                std::filesystem::path(config.input_file).extension().string();
+            if (!config.mu &&
+                (extension == ".jpg" || extension == ".jpeg" || extension == ".txt")) {
+                auto rec = reconstruct_file(received_packets[u], payloads);
+
+                std::string filename = std::filesystem::path(config.input_file).stem().string();
+                std::string output_path = output_dir + "/" + filename + "_reconstructed";
+
+                save_file(rec.data, output_path, output_dir, extension);
+
+                const std::size_t lost_bytes =
+                    std::count(rec.lost.begin(), rec.lost.end(), uint8_t{1});
+                std::cout << "Lost bytes: " << lost_bytes << " / " << rec.data.size() << "\n";
+
+                if (extension == ".jpg" || extension == ".jpeg") {
+                    try {
+                        auto damaged = jpegres::find_damaged_intervals(flatten(payloads), rec.lost);
+                        auto img = jpegres::decode_and_mark(rec.data, damaged);
+                        save_ppm(img, output_path + "_marked.ppm");
+                        std::cout << "Marked image saved to: " << output_path << "_marked.png\n";
+                    } catch (const std::exception& e) {
+                        std::cerr << "Could not decode image (header packets lost?): " << e.what()
+                                  << "\n";
+                    }
                 }
             }
         }
     }
-};
+    if (config.mode == "siso" || config.mu || (use0 && use1)) {
+
+        info.timings.cfo_correction_ms = rx_stats.timings.cfo_correction_ms;
+        info.timings.rrc_filter_ms = rx_stats.timings.rrc_filter_ms;
+        info.timings.synchronization_ms = rx_stats.timings.synchronization_ms;
+        info.timings.demodulation_ms = rx_stats.timings.demodulation_ms;
+        info.timings.parsing_ms = rx_stats.timings.parsing_ms;
+        info.timings.total_ms = rx_stats.timings.total_ms;
+
+        std::cout << "Time for CFO correction:   " << info.timings.cfo_correction_ms << " ms\n";
+        std::cout << "Time for filter:             " << info.timings.rrc_filter_ms << " ms\n";
+        std::cout << "Time for synchronization:    " << info.timings.synchronization_ms << " ms\n";
+        std::cout << "Time for demodulation:       " << info.timings.demodulation_ms << " ms\n";
+        std::cout << "Time for parsing:            " << info.timings.parsing_ms << " ms\n";
+        std::cout << "Total time for decoding:     " << info.timings.total_ms << " ms\n";
+    }
+}
 
 /**
  * @brief Replays a previously recorded test
@@ -720,33 +751,38 @@ inline int run_replay_test(const std::string& recording_dir) {
     std::cout << "\n========== REPLAYING RECORDING ==========\n";
     std::cout << "Label:        " << replay_config.label << '\n';
     std::cout << "Mode:         " << replay_config.mode << '\n';
+    std::cout << "MU:           " << (replay_config.mu ? "yes" : "no") << '\n';
     std::cout << "Packets:      " << replay_config.num_packets << '\n';
     std::cout << "Payload size: " << replay_config.payload_size << '\n';
 
     std::vector<std::vector<std::complex<float>>> captured_samples;
     for (std::size_t ch = 0; ch < replay_config.rx_channels; ++ch) {
-        std::string filename = recording_dir + "/rx" + std::to_string(ch) + ".iq";
-
-        captured_samples.push_back(iq_recording::load_channel(filename));
+        captured_samples.push_back(
+            iq_recording::load_channel(recording_dir + "/rx" + std::to_string(ch) + ".iq"));
     }
 
-    auto transmitted_payloads =
-        iq_recording::load_transmitted_payloads(recording_dir + "/payloads.bin");
-
-    replay_config.num_packets = transmitted_payloads.size();
+    std::vector<std::vector<std::vector<uint8_t>>> message(2);
+    message[0] = iq_recording::load_transmitted_payloads(recording_dir + "/payloads.bin");
+    if (replay_config.mu)
+        message[1] = iq_recording::load_transmitted_payloads(recording_dir + "/payloads1.bin");
+    else
+        message[1] = message[0]; // non-MU: both TX channels transmit the same message
 
     if (replay_config.mode == "siso") {
-        evaluate("RX0 only", true, false, replay_config, transmitted_payloads, captured_samples);
+        evaluate("RX0 only", true, false, replay_config, message, captured_samples);
     } else if (replay_config.mode == "simo") {
-        evaluate("RX0 only", true, false, replay_config, transmitted_payloads, captured_samples);
-        evaluate("RX1 only", false, true, replay_config, transmitted_payloads, captured_samples);
-        evaluate("RX0+RX1 (MRC)", true, true, replay_config, transmitted_payloads,
+        evaluate("RX0 only", true, false, replay_config, message, captured_samples);
+        evaluate("RX1 only", false, true, replay_config, message, captured_samples);
+        evaluate("RX0+RX1 (MRC)", true, true, replay_config, message,
                  captured_samples);
     } else if (replay_config.mode == "mimo") {
-        // evaluate("RX0 only", true, false, replay_config, transmitted_payloads, captured_samples);
-        // evaluate("RX1 only", false, true, replay_config, transmitted_payloads, captured_samples);
-        evaluate("RX0+RX1 (MRC)", true, true, replay_config, transmitted_payloads,
-                 captured_samples);
+        if (replay_config.mu) {
+            evaluate("ZF", true, true, replay_config, message, captured_samples);
+        } else {
+            evaluate("RX0 only", true, false, replay_config, message, captured_samples);
+            evaluate("RX1 only", false, true, replay_config, message, captured_samples);
+            evaluate("RX0+RX1 (MRC)", true, true, replay_config, message, captured_samples);
+        }
     }
 
     return 0;
@@ -905,16 +941,16 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
     }
 
     if (options.mu) {
-        if (options.tx_serial == options.rx_serial) {
-            std::cerr
-                << "For MU mode, Base station (TX) serial and User (RX) serial must be different"
-                << std::endl;
-            return false;
-        }
-        if (!options.replay_file.empty()) {
-            std::cerr << "For MU mode, replaying is not yet supported" << std::endl;
-            return false;
-        }
+        // if (options.tx_serial == options.rx_serial) {
+        //     std::cerr
+        //         << "For MU mode, Base station (TX) serial and User (RX) serial must be different"
+        //         << std::endl;
+        //     return false;
+        // }
+        // if (!options.replay_file.empty()) {
+        //     std::cerr << "For MU mode, replaying is not yet supported" << std::endl;
+        //     return false;
+        // }
         if (options.tx_channels != 2 || options.rx_channels != 2) {
             std::cerr << "For MU mode, both Base station (TX) and User (RX) must havve 2 channels "
                          "each, overriding user input"
