@@ -40,6 +40,8 @@ static constexpr double TX_BANDWIDTH = 1.5e6;
 static constexpr std::size_t NUM_TX_CHANNELS = 2;
 static const std::vector<std::size_t> TX_CHANNELS = {0, 1};
 
+constexpr int TX_DELAY_MS = 10;
+constexpr float TX_MAX_AMPLITUDE = 0.7f;
 //---------------RX----------------
 
 // RX node
@@ -55,4 +57,5 @@ static constexpr double RX_BANDWIDTH = 1.5e6;
 static constexpr std::size_t NUM_RX_CHANNELS = 2;
 static const std::vector<std::size_t> RX_CHANNELS = {0, 1};
 
+constexpr std::size_t RX_CHUNK_SIZE = 4096;
 // } // namespace config

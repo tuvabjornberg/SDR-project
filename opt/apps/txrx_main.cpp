@@ -1,5 +1,4 @@
 // #include "common/config.h"
-#include "common/settings.h"
 // #include "mac/packet.h"
 #include "mac/preamble.h"
 // #include "pipeline/rx_pipeline.h"
@@ -37,7 +36,6 @@ static void add_awgn(std::vector<std::complex<float>>& samples, double snr_db,
         samples[k] += std::complex<float>{n(noise_rng), n(noise_rng)};
 }
 
-
 SdrDevices initialize_sdrs(const TestConfig& options, std::size_t num_tx_channels,
                            std::size_t num_rx_channels) {
     SdrDevices devices;
@@ -59,21 +57,6 @@ SdrDevices initialize_sdrs(const TestConfig& options, std::size_t num_tx_channel
 
     return devices;
 }
-
-//  struct rusage cpu_end{};
-//     getrusage(RUSAGE_SELF, &cpu_end);
-
-//     double cpu_user_time = (cpu_end.ru_utime.tv_sec - cpu_start.ru_utime.tv_sec) +
-//                            1e-6 * (cpu_end.ru_utime.tv_usec - cpu_start.ru_utime.tv_usec);
-
-//     double cpu_system_time = (cpu_end.ru_stime.tv_sec - cpu_start.ru_stime.tv_sec) +
-//                              1e-6 * (cpu_end.ru_stime.tv_usec - cpu_start.ru_stime.tv_usec);
-
-//     std::cout << "CPU user time:   " << cpu_user_time << " s" << std::endl;
-//     std::cout << "CPU system time: " << cpu_system_time << " s" << std::endl;
-//     std::cout << "CPU total time:  " << cpu_user_time + cpu_system_time << " s" << std::endl;
-//     std::cout << "CPU time/packet: " << (cpu_user_time + cpu_system_time) / config.num_packets
-//               << " s" << std::endl;
 
 int run_loopback_test(const TestConfig& config, bool use_noise) {
     constexpr std::size_t LEAD_IN = 2400;
@@ -178,29 +161,39 @@ int main(int argc, char** argv) {
     if (config.mode == "loopback") {
         return run_loopback_test(config, false);
     }
-
     if (config.mode == "loopback-noise") {
         return run_loopback_test(config, true);
+    }
+    if (!config.replay_file.empty()) {
+        return run_replay_test(config.replay_file);
     }
 
     SdrDevices sdr_devices = initialize_sdrs(config, config.tx_channels, config.rx_channels);
     std::unique_ptr<Transmitter> tx = std::move(sdr_devices.tx);
     std::unique_ptr<Receiver> rx = std::move(sdr_devices.rx);
 
-    // Artificial payload
+    TxPipeline tx_pipeline;
     std::vector<std::vector<uint8_t>> transmitted_payloads;
-    transmitted_payloads.reserve(config.num_packets);
-    for (std::size_t i = 0; i < config.num_packets; ++i) {
-        transmitted_payloads.push_back(make_test_payload(i, config.payload_size));
+    if (config.input_file.empty()) {
+        // Artificial payload
+        transmitted_payloads.reserve(config.num_packets);
+        for (std::size_t i = 0; i < config.num_packets; ++i) {
+            transmitted_payloads.push_back(make_test_payload(i, config.payload_size));
+        }
+    } else {
+        transmitted_payloads = tx_pipeline.file_reader(config.input_file, config.payload_size);
+        std::cout << "Number of packets generated from " << config.input_file << ": "
+                  << transmitted_payloads.size() << std::endl;
+        config.num_packets = transmitted_payloads.size();
     }
 
     // RX
-    const double capture_s = capture_time(config);
-    const auto capture_duration = std::chrono::duration<double>(capture_s);
+    config.capture_s = capture_time(config);
+    const auto capture_duration = std::chrono::duration<double>(config.capture_s);
 
     std::vector<std::vector<std::complex<float>>> captured_samples(config.rx_channels);
     for (auto& channel : captured_samples) {
-        channel.reserve(static_cast<std::size_t>(capture_s * SAMPLE_FREQ * 1.2));
+        channel.reserve(static_cast<std::size_t>(config.capture_s * SAMPLE_FREQ * 1.2));
     }
 
     rx->start();
@@ -209,7 +202,7 @@ int main(int argc, char** argv) {
     std::thread rx_thread([&]() {
         while (std::chrono::steady_clock::now() - start < capture_duration) {
 
-            auto chunk = rx->receive(settings::RX_CHUNK_SIZE);
+            auto chunk = rx->receive(RX_CHUNK_SIZE);
 
             for (std::size_t ch = 0; ch < chunk.samples.size(); ++ch) {
                 captured_samples[ch].insert(captured_samples[ch].end(), chunk.samples[ch].begin(),
@@ -221,12 +214,11 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200)); // after rx.start(), before TX
 
     // TX
-    TxPipeline tx_pipeline;
     size_t num_sent;
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    for (std::size_t i = 0; i < config.num_packets; ++i) {
+    for (std::size_t i = 0; i < transmitted_payloads.size(); ++i) {
         auto samples = tx_pipeline.generate_samples(transmitted_payloads[i]);
 
         if (samples.empty()) {
@@ -254,7 +246,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(settings::TX_DELAY_MS));
+        std::this_thread::sleep_for(std::chrono::milliseconds(TX_DELAY_MS));
     }
 
     std::cout << "[OK] Transmission complete" << std::endl;
@@ -268,6 +260,27 @@ int main(int argc, char** argv) {
     rx_thread.join();
     std::cout << "[OK] RX capture complete" << std::endl;
 
+    if (config.record) { // Recording
+        std::filesystem::create_directories(config.out_dir);
+
+        // RX samples
+        for (std::size_t ch = 0; ch < captured_samples.size(); ++ch) {
+            std::string filename = config.out_dir + "/rx" + std::to_string(ch) + ".iq";
+            iq_recording::save_channel(captured_samples[ch], filename);
+            std::cout << "Saved RX channel " << ch << ": " << captured_samples[ch].size()
+                      << " samples\n";
+        }
+
+        // Payload
+        std::string payload_filename = config.out_dir + "/payloads.bin";
+        iq_recording::save_payloads(transmitted_payloads, payload_filename);
+
+        // Config
+        save_metadata(config, config.out_dir);
+
+        std::cout << "[OK] Recording saved to: " << config.out_dir << std::endl;
+    }
+
     if (config.mode == "siso") {
         evaluate("RX0 only", true, false, config, transmitted_payloads, captured_samples);
     } else if (config.mode == "simo") {
@@ -275,8 +288,8 @@ int main(int argc, char** argv) {
         evaluate("RX1 only", false, true, config, transmitted_payloads, captured_samples);
         evaluate("RX0+RX1 (MRC)", true, true, config, transmitted_payloads, captured_samples);
     } else if (config.mode == "mimo") {
-        evaluate("RX0 only", true, false, config, transmitted_payloads, captured_samples);
-        evaluate("RX1 only", false, true, config, transmitted_payloads, captured_samples);
+        // evaluate("RX0 only", true, false, config, transmitted_payloads, captured_samples);
+        // evaluate("RX1 only", false, true, config, transmitted_payloads, captured_samples);
         evaluate("RX0+RX1 (MRC)", true, true, config, transmitted_payloads, captured_samples);
     } else if (config.mode == "loopback" || config.mode == "loopback-noise") {
         evaluate(config.mode.data(), true, true, config, transmitted_payloads, captured_samples);

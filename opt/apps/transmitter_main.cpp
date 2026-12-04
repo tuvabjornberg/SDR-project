@@ -19,17 +19,26 @@ int main(int argc, char** argv) {
     std::cout << "Packets:       " << config.num_packets << std::endl;
     std::cout << "Payload size:  " << config.payload_size << " bytes" << std::endl;
 
-    // Initialize TX SDR only
-    auto tx = std::make_unique<Transmitter>(config.tx_serial, config.tx_channels, config.tx_gain);
-
-    // Artificial payload
-    std::vector<std::vector<uint8_t>> transmitted_payloads;
-    transmitted_payloads.reserve(config.num_packets);
-    for (std::size_t i = 0; i < config.num_packets; ++i) {
-        transmitted_payloads.push_back(make_test_payload(i, config.payload_size));
+    if (!config.replay_file.empty()) {
+        return run_replay_test(config.replay_file);
     }
+    
+    // Initialize TX SDR only
+    auto tx = std::make_unique<Transmitter>(config.tx_serial, config.tx_channels);
 
     TxPipeline tx_pipeline;
+
+    std::vector<std::vector<uint8_t>> transmitted_payloads;
+    if (config.input_file.empty()) {
+        // Artificial payload
+        transmitted_payloads.reserve(config.num_packets);
+        for (std::size_t i = 0; i < config.num_packets; ++i) {
+            transmitted_payloads.push_back(make_test_payload(i, config.payload_size));
+        }
+    } else {
+        transmitted_payloads = tx_pipeline.file_reader(config.input_file, config.payload_size);
+    }
+
     size_t num_sent;
 
     std::cout << "[TX] SDR initialized. Starting transmission in 3 seconds..." << std::endl;
@@ -38,7 +47,7 @@ int main(int argc, char** argv) {
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    for (std::size_t i = 0; i < config.num_packets; ++i) {
+    for (std::size_t i = 0; i < transmitted_payloads.size(); ++i) {
         auto samples = tx_pipeline.generate_samples(transmitted_payloads[i]);
 
         if (samples.empty()) {
@@ -66,7 +75,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(settings::TX_DELAY_MS));
+        std::this_thread::sleep_for(std::chrono::milliseconds(TX_DELAY_MS));
     }
 
     std::cout << "[OK] Transmission complete" << std::endl;

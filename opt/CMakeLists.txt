@@ -26,6 +26,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD"
 endif()
 
 find_package(UHD 4.9.0 REQUIRED)
+find_package(JPEG QUIET)
+
+if(NOT JPEG_FOUND)
+    message(FATAL_ERROR
+        "JPEG development library not found!\n"
+        "Ubuntu/Debian: sudo apt install libjpeg-dev\n"
+        "Fedora: sudo dnf install libjpeg-turbo-devel"
+    )
+endif()
 
 include(UHDMinDepVersions)
 
@@ -126,26 +135,15 @@ target_link_libraries(pipeline
     PUBLIC
         mac
         phy
+        JPEG::JPEG
 
     PRIVATE
         project_warnings
 )
 
 if(BUILD_APPS)
-
-    add_executable(main
-        tests/main.cpp
-    )
-
-    target_link_libraries(main
-        PRIVATE
-            radio
-            pipeline
-            project_warnings
-    )
-
     add_executable(transmitter
-        apps/transmitter.cpp
+        apps/transmitter_main.cpp
     )
 
     target_link_libraries(transmitter
@@ -156,7 +154,7 @@ if(BUILD_APPS)
     )
 
     add_executable(receiver
-        apps/receiver.cpp
+        apps/receiver_main.cpp
     )
 
     target_link_libraries(receiver
@@ -167,7 +165,7 @@ if(BUILD_APPS)
     )
 
     add_executable(txrx
-        apps/txrx.cpp
+        apps/txrx_main.cpp
     )
 
     target_link_libraries(txrx
@@ -184,7 +182,7 @@ if(BUILD_TESTS)
     enable_testing()
 
     add_executable(tone_test
-        tests/mimo_tone_test.cpp
+        tests/tone/mimo_tone_test.cpp
     )
 
     target_link_libraries(tone_test
