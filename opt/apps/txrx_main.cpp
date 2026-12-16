@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
         }
 
         for (std::size_t u = 0; u < (config.mu ? 2 : 1); ++u) {
-            const auto& input = config.inputs[u];
+            auto& input = config.inputs[u];
 
             if (input.is_file) {
                 TxPipeline& pipeline = (u == 0) ? tx_pipeline1 : tx_pipeline2;
@@ -337,6 +337,7 @@ int main(int argc, char** argv) {
                 message[u] = pipeline.file_reader(input.filename, config.payload_size);
                 std::cout << "Number of packets generated from " << input.filename << ": "
                           << message[u].size() << std::endl;
+                input.num_packets = message[u].size();
             } else {
                 // Artificial payload
                 for (std::size_t i = 0; i < input.num_packets; ++i) {

@@ -1049,6 +1049,6 @@ inline double capture_time(TestConfig& config) {
     const auto most_packets =
         config.mu ? std::max(config.inputs[0].num_packets, config.inputs[1].num_packets)
                   : config.inputs[0].num_packets;
-    std::cout << "Capture time: " << most_packets * per_packet_s * 2.8 + 2.0 << " s" << std::endl;
-    return most_packets * per_packet_s * 2.8 + 2.0; // margin
+    std::cout << "Capture time: " << most_packets * per_packet_s * 2.0 + 2.0 << " s" << std::endl;
+    return most_packets * per_packet_s * 2.0 + 2.0; // margin
 }

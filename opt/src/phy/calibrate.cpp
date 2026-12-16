@@ -44,9 +44,6 @@ bool estimate_H(const std::vector<Detection>& detections, std::size_t slot_len,
         const std::size_t relative = d.offset - first;
         const std::size_t slot = (relative + slot_len / 2) / slot_len;
 
-        std::cout << "[CAL] offset=" << d.offset << " relative=" << relative << " slot=" << slot
-                  << " expected_tx=" << (slot % 2) << " metric=" << d.metric << '\n';
-
         if (slot >= num_slots)
             continue;
 
