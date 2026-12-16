@@ -20,13 +20,20 @@
 #include <unordered_map>
 #include <vector>
 
-struct TestConfig {
+struct UserInput {
+    bool is_file = false;
+    std::string filename;
     std::size_t num_packets = 0;
+};
+
+struct TestConfig {
+    std::vector<UserInput> inputs;
     std::size_t payload_size = 32;
     int packet_interval_ms = 10;
 
     std::string mode;
     bool mu = false;
+    H2x2 H{};
     std::size_t tx_channels = 2;
     std::size_t rx_channels = 2;
     bool single_sdr = false;
@@ -42,8 +49,6 @@ struct TestConfig {
 
     std::size_t LEAD_IN = 2400;
     std::size_t TAIL = 400;
-
-    std::string input_file = "";
 };
 
 struct SdrDevices {
@@ -245,7 +250,7 @@ inline void save_file(const std::vector<uint8_t>& data, const std::string& filen
  * @param config the configs to be saved
  * @param out_dir the direcorry to save the file
  */
-inline void save_metadata(const TestConfig& config, const std::string& out_dir) {
+inline void save_metadata(const TestConfig& config, const std::string& out_dir, const H2x2& H) {
     std::ofstream file(out_dir + "/metadata.csv");
 
     if (!file)
@@ -258,6 +263,15 @@ inline void save_metadata(const TestConfig& config, const std::string& out_dir) 
     file << "mode," << config.mode << '\n';
     file << "mu," << config.mu << '\n';
 
+    file << "H00_real," << H[0][0].real() << '\n';
+    file << "H00_imag," << H[0][0].imag() << '\n';
+    file << "H01_real," << H[0][1].real() << '\n';
+    file << "H01_imag," << H[0][1].imag() << '\n';
+    file << "H10_real," << H[1][0].real() << '\n';
+    file << "H10_imag," << H[1][0].imag() << '\n';
+    file << "H11_real," << H[1][1].real() << '\n';
+    file << "H11_imag," << H[1][1].imag() << '\n';
+
     file << "tx_channels," << config.tx_channels << '\n';
     file << "rx_channels," << config.rx_channels << '\n';
     file << "single_sdr," << config.single_sdr << '\n';
@@ -265,7 +279,13 @@ inline void save_metadata(const TestConfig& config, const std::string& out_dir) 
     file << "tx_serial," << config.tx_serial << '\n';
     file << "rx_serial," << config.rx_serial << '\n';
 
-    file << "num_packets," << config.num_packets << '\n';
+    if (config.mu) {
+        file << "num_packets_user0," << config.inputs[0].num_packets << '\n';
+        file << "num_packets_user1," << config.inputs[1].num_packets << '\n';
+    } else {
+        file << "num_packets," << config.inputs[0].num_packets << '\n';
+    }
+
     file << "payload_size," << config.payload_size << '\n';
     file << "packet_interval_ms," << config.packet_interval_ms << '\n';
 
@@ -328,6 +348,11 @@ inline TestConfig load_metadata(const std::string& input_dir) {
     config.mode = get("mode");
     config.mu = std::stoi(get("mu")) != 0;
 
+    config.H[0][0] = cf(std::stod(get("H00_real")), std::stod(get("H00_imag")));
+    config.H[0][1] = cf(std::stod(get("H01_real")), std::stod(get("H01_imag")));
+    config.H[1][0] = cf(std::stod(get("H10_real")), std::stod(get("H10_imag")));
+    config.H[1][1] = cf(std::stod(get("H11_real")), std::stod(get("H11_imag")));
+
     config.tx_channels = std::stoull(get("tx_channels"));
     config.rx_channels = std::stoull(get("rx_channels"));
     config.single_sdr = std::stoi(get("single_sdr")) != 0;
@@ -335,7 +360,22 @@ inline TestConfig load_metadata(const std::string& input_dir) {
     config.tx_serial = get("tx_serial");
     config.rx_serial = get("rx_serial");
 
-    config.num_packets = std::stoull(get("num_packets"));
+    if (config.mu) {
+        UserInput user0;
+        user0.num_packets = std::stoull(get("num_packets_user0"));
+
+        UserInput user1;
+        user1.num_packets = std::stoull(get("num_packets_user1"));
+
+        config.inputs.push_back(user0);
+        config.inputs.push_back(user1);
+    } else {
+        UserInput user;
+        user.num_packets = std::stoull(get("num_packets"));
+
+        config.inputs.push_back(user);
+    }
+
     config.payload_size = std::stoull(get("payload_size"));
     config.packet_interval_ms = std::stoi(get("packet_interval_ms"));
 
@@ -562,7 +602,8 @@ inline bool better(const PacketResult& a, const PacketResult& b) {
  */
 inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& config,
                      const std::vector<std::vector<std::vector<uint8_t>>>& messages,
-                     const std::vector<std::vector<std::complex<float>>>& captured_samples) {
+                     const std::vector<std::vector<std::complex<float>>>& captured_samples,
+                     const H2x2& H) {
     auto in = captured_samples;
 
     // channel masking
@@ -574,6 +615,7 @@ inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& c
     }
 
     RxPipeline rx_pipeline;
+    rx_pipeline.set_H(H);
 
     std::cout << "Decoding packets started" << std::endl;
     const auto received_packets = rx_pipeline.decode_packets(in, config.mu);
@@ -663,6 +705,12 @@ inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& c
                                   ? (u < rejected_packets.size() ? rejected_packets[u].size() : 0)
                                   : parse_failures;
         info.invalid_seq = invalid_seq;
+        info.timings.cfo_correction_ms = rx_stats.timings.cfo_correction_ms;
+        info.timings.rrc_filter_ms = rx_stats.timings.rrc_filter_ms;
+        info.timings.synchronization_ms = rx_stats.timings.synchronization_ms;
+        info.timings.demodulation_ms = rx_stats.timings.demodulation_ms;
+        info.timings.parsing_ms = rx_stats.timings.parsing_ms;
+        info.timings.total_ms = rx_stats.timings.total_ms;
 
         std::string output_dir =
             config.record ? "tests/recordings/" + config.label : config.out_dir;
@@ -690,45 +738,41 @@ inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& c
             std::cout << "Bit errors:    " << s.bit_errors << std::endl;
             std::cout << "BER:           " << s.ber * 100.0 << " %\n" << std::endl;
 
-            // MU not supperted yet
-            const std::string extension =
-                std::filesystem::path(config.input_file).extension().string();
-            if (!config.mu &&
-                (extension == ".jpg" || extension == ".jpeg" || extension == ".txt")) {
-                auto rec = reconstruct_file(received_packets[u], payloads);
+            if (u < config.inputs.size() && config.inputs[u].is_file) {
+                const std::string extension =
+                    std::filesystem::path(config.inputs[u].filename).extension().string();
+                if (extension == ".jpg" || extension == ".jpeg" || extension == ".txt") {
+                    auto rec = reconstruct_file(received_packets[u], payloads);
 
-                std::string filename = std::filesystem::path(config.input_file).stem().string();
-                std::string output_path = output_dir + "/" + filename + "_reconstructed";
+                    std::string filename =
+                        std::filesystem::path(config.inputs[u].filename).stem().string();
+                    std::string output_path = output_dir + "/" + filename + "_reconstructed";
 
-                save_file(rec.data, output_path, output_dir, extension);
+                    save_file(rec.data, output_path, output_dir, extension);
 
-                const std::size_t lost_bytes =
-                    std::count(rec.lost.begin(), rec.lost.end(), uint8_t{1});
-                std::cout << "Lost bytes: " << lost_bytes << " / " << rec.data.size() << "\n";
+                    const std::size_t lost_bytes =
+                        std::count(rec.lost.begin(), rec.lost.end(), uint8_t{1});
+                    std::cout << "Lost bytes: " << lost_bytes << " / " << rec.data.size() << "\n";
 
-                if (extension == ".jpg" || extension == ".jpeg") {
-                    try {
-                        auto damaged = jpegres::find_damaged_intervals(flatten(payloads), rec.lost);
-                        auto img = jpegres::decode_and_mark(rec.data, damaged);
-                        save_ppm(img, output_path + "_marked.ppm");
-                        std::cout << "Marked image saved to: " << output_path << "_marked.png\n";
-                    } catch (const std::exception& e) {
-                        std::cerr << "Could not decode image (header packets lost?): " << e.what()
-                                  << "\n";
+                    if (extension == ".jpg" || extension == ".jpeg") {
+                        try {
+                            auto damaged =
+                                jpegres::find_damaged_intervals(flatten(payloads), rec.lost);
+                            auto img = jpegres::decode_and_mark(rec.data, damaged);
+                            save_ppm(img, output_path + "_marked.ppm");
+                            std::cout << "Marked image saved to: " << output_path
+                                      << "_marked.png\n";
+                        } catch (const std::exception& e) {
+                            std::cerr
+                                << "Could not decode image (header packets lost?): " << e.what()
+                                << "\n";
+                        }
                     }
                 }
             }
         }
     }
     if (config.mode == "siso" || config.mu || (use0 && use1)) {
-
-        info.timings.cfo_correction_ms = rx_stats.timings.cfo_correction_ms;
-        info.timings.rrc_filter_ms = rx_stats.timings.rrc_filter_ms;
-        info.timings.synchronization_ms = rx_stats.timings.synchronization_ms;
-        info.timings.demodulation_ms = rx_stats.timings.demodulation_ms;
-        info.timings.parsing_ms = rx_stats.timings.parsing_ms;
-        info.timings.total_ms = rx_stats.timings.total_ms;
-
         std::cout << "Time for CFO correction:   " << info.timings.cfo_correction_ms << " ms\n";
         std::cout << "Time for filter:             " << info.timings.rrc_filter_ms << " ms\n";
         std::cout << "Time for synchronization:    " << info.timings.synchronization_ms << " ms\n";
@@ -752,7 +796,14 @@ inline int run_replay_test(const std::string& recording_dir) {
     std::cout << "Label:        " << replay_config.label << '\n';
     std::cout << "Mode:         " << replay_config.mode << '\n';
     std::cout << "MU:           " << (replay_config.mu ? "yes" : "no") << '\n';
-    std::cout << "Packets:      " << replay_config.num_packets << '\n';
+    std::cout << "Packets:      ";
+    if (replay_config.mu) {
+        std::cout << "User 0: " << replay_config.inputs[0].num_packets
+                  << " User 1: " << replay_config.inputs[1].num_packets;
+    } else {
+        std::cout << replay_config.inputs[0].num_packets;
+    }
+    std::cout << '\n';
     std::cout << "Payload size: " << replay_config.payload_size << '\n';
 
     std::vector<std::vector<std::complex<float>>> captured_samples;
@@ -769,19 +820,18 @@ inline int run_replay_test(const std::string& recording_dir) {
         message[1] = message[0]; // non-MU: both TX channels transmit the same message
 
     if (replay_config.mode == "siso") {
-        evaluate("RX0 only", true, false, replay_config, message, captured_samples);
+        evaluate("RX0 only", true, false, replay_config, message, captured_samples, {});
     } else if (replay_config.mode == "simo") {
-        evaluate("RX0 only", true, false, replay_config, message, captured_samples);
-        evaluate("RX1 only", false, true, replay_config, message, captured_samples);
-        evaluate("RX0+RX1 (MRC)", true, true, replay_config, message,
-                 captured_samples);
+        evaluate("RX0 only", true, false, replay_config, message, captured_samples, {});
+        evaluate("RX1 only", false, true, replay_config, message, captured_samples, {});
+        evaluate("RX0+RX1 (MRC)", true, true, replay_config, message, captured_samples, {});
     } else if (replay_config.mode == "mimo") {
         if (replay_config.mu) {
-            evaluate("ZF", true, true, replay_config, message, captured_samples);
+            evaluate("ZF", true, true, replay_config, message, captured_samples, replay_config.H);
         } else {
-            evaluate("RX0 only", true, false, replay_config, message, captured_samples);
-            evaluate("RX1 only", false, true, replay_config, message, captured_samples);
-            evaluate("RX0+RX1 (MRC)", true, true, replay_config, message, captured_samples);
+            evaluate("RX0 only", true, false, replay_config, message, captured_samples, {});
+            evaluate("RX1 only", false, true, replay_config, message, captured_samples, {});
+            evaluate("RX0+RX1 (MRC)", true, true, replay_config, message, captured_samples, {});
         }
     }
 
@@ -868,8 +918,7 @@ inline void print_options(Node node) {
             "Number of RX channels, 1 channel = RX2 A and 2 channels = RX2 A & RX2 B (default: 2)");
         print_option("--label <TEXT>", "Experiment name stored in every CSV row");
         print_option("--input <FILEPATH or NUMBER>",
-                     "The filepath to the input file to transmit (.txt or .jpeg/.jpg) (not "
-                     "available for mu mode) or the "
+                     "The filepath to the input file to transmit (.txt or .jpeg/.jpg) or the "
                      "number of packets sent from a synthetic counter as data");
         print_option("--output <FILEPATH>", "Output directory (default: tests/outlog)");
         break;
@@ -911,25 +960,41 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
         } else if (arg == "--label" && i + 1 < argc) {
             options.label = argv[++i];
         } else if (arg == "--input" && i + 1 < argc) {
-            std::string input = argv[++i];
-            bool is_number =
-                !input.empty() && std::all_of(input.begin(), input.end(),
-                                              [](unsigned char c) { return std::isdigit(c); });
+            while (i + 1 < argc && argv[i + 1][0] != '-') {
+                std::string input = argv[++i];
 
-            if (is_number) {
-                options.num_packets = std::stoull(input);
-                if (options.num_packets == 0) {
-                    std::cerr << "Number of packets must be greater than zero\n";
-                    return false;
+                bool is_number =
+                    !input.empty() && std::all_of(input.begin(), input.end(),
+                                                  [](unsigned char c) { return std::isdigit(c); });
+
+                UserInput user_input;
+
+                if (is_number) {
+                    user_input.num_packets = std::stoull(input);
+
+                    if (user_input.num_packets == 0) {
+                        std::cerr << "Number of packets must be greater than zero\n";
+                        return false;
+                    }
+                } else {
+                    const std::string extension = std::filesystem::path(input).extension().string();
+
+                    if (extension != ".txt" && extension != ".jpeg" && extension != ".jpg") {
+                        std::cerr << "Unsupported input file format\n";
+                        return false;
+                    }
+
+                    if (!std::filesystem::exists(input) ||
+                        !std::filesystem::is_regular_file(input)) {
+                        std::cerr << "Input file does not exist: " << input << '\n';
+                        return false;
+                    }
+
+                    user_input.is_file = true;
+                    user_input.filename = input;
                 }
-            } else {
-                options.input_file = input;
-                std::string extension = std::filesystem::path(input).extension().string();
-                if (extension != ".txt" && extension != ".jpeg" && extension != ".jpg") {
-                    std::cerr
-                        << "Unsupported input file format, must be either .txt or .jpg/.jpeg\n";
-                    return false;
-                }
+
+                options.inputs.push_back(user_input);
             }
         } else if (arg == "--output" && i + 1 < argc) {
             options.out_dir = argv[++i];
@@ -940,19 +1005,17 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
         }
     }
 
+    const std::size_t expected_inputs = options.mu ? 2 : 1;
+
+    if (options.inputs.size() != expected_inputs && options.replay_file.empty()) {
+        std::cerr << (options.mu ? "MU mode requires exactly two inputs\n"
+                                 : "Non-MU mode requires exactly one input\n");
+        return false;
+    }
+
     if (options.mu) {
-        // if (options.tx_serial == options.rx_serial) {
-        //     std::cerr
-        //         << "For MU mode, Base station (TX) serial and User (RX) serial must be different"
-        //         << std::endl;
-        //     return false;
-        // }
-        // if (!options.replay_file.empty()) {
-        //     std::cerr << "For MU mode, replaying is not yet supported" << std::endl;
-        //     return false;
-        // }
         if (options.tx_channels != 2 || options.rx_channels != 2) {
-            std::cerr << "For MU mode, both Base station (TX) and User (RX) must havve 2 channels "
+            std::cout << "For MU mode, both Base station (TX) and User (RX) must havve 2 channels "
                          "each, overriding user input"
                       << std::endl;
             options.tx_channels = 2;
@@ -983,7 +1046,9 @@ inline double capture_time(TestConfig& config) {
     const double per_packet_s = (config.LEAD_IN + config.TAIL) / double(SAMPLE_FREQ) +
                                 (MIN_PACKET_SIZE + config.payload_size * 8) / double(SYMBOL_RATE) +
                                 TX_DELAY_MS / 1000.0;
-    std::cout << "Capture time: " << config.num_packets * per_packet_s * 2.8 + 2.0 << " s"
-              << std::endl;
-    return config.num_packets * per_packet_s * 2.8 + 2.0; // margin
+    const auto most_packets =
+        config.mu ? std::max(config.inputs[0].num_packets, config.inputs[1].num_packets)
+                  : config.inputs[0].num_packets;
+    std::cout << "Capture time: " << most_packets * per_packet_s * 2.8 + 2.0 << " s" << std::endl;
+    return most_packets * per_packet_s * 2.8 + 2.0; // margin
 }

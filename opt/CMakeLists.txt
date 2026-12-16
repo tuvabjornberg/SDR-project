@@ -84,6 +84,7 @@ add_library(phy STATIC
     src/phy/modulator.cpp
     src/phy/synchronizer.cpp
     src/phy/filter.cpp
+    src/phy/calibrate.cpp
 )
 
 target_include_directories(phy
