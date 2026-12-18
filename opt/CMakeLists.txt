@@ -85,6 +85,7 @@ add_library(phy STATIC
     src/phy/modulator.cpp
     src/phy/synchronizer.cpp
     src/phy/filter.cpp
+    src/phy/calibrate.cpp
 )
 
 target_include_directories(phy
@@ -235,7 +236,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(siso_tone_test
-        tests/siso_tone_test.cpp
+        tests/mixed/siso_tone_test.cpp
     )
 
     target_link_libraries(siso_tone_test
@@ -246,7 +247,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(tx_usb_smoke_test
-        tests/tx_usb_smoke_test.cpp
+        tests/mixed/tx_usb_smoke_test.cpp
     )
 
     target_link_libraries(tx_usb_smoke_test
@@ -268,7 +269,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(mimo_tone_response_test
-        tests/mimo_tone_response_test.cpp
+        tests/mixed/mimo_tone_response_test.cpp
     )
 
     target_link_libraries(mimo_tone_response_test
@@ -291,7 +292,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(tx_rx_rrc_test
-        tests/tx_rx_rrc_test.cpp
+        tests/mixed/tx_rx_rrc_test.cpp
     )
 
     target_link_libraries(tx_rx_rrc_test
@@ -302,7 +303,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(rx_pipeline_filter_test
-        tests/rx_pipeline_filter_test.cpp
+        tests/mixed/rx_pipeline_filter_test.cpp
     )
 
     target_link_libraries(rx_pipeline_filter_test
@@ -318,7 +319,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(fec_test
-        tests/fec_test.cpp
+        tests/mixed/fec_test.cpp
     )
 
     target_link_libraries(fec_test
@@ -333,7 +334,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(modulator_soft_test
-        tests/modulator_soft_test.cpp
+        tests/mixed/modulator_soft_test.cpp
     )
 
     target_link_libraries(modulator_soft_test
@@ -348,7 +349,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(siso
-        tests/siso.cpp
+        tests/mixed/siso.cpp
     )
 
     target_link_libraries(siso
@@ -359,7 +360,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(multi_functional_testing
-        tests/multi_functional_testing.cpp
+        tests/mixed/multi_functional_testing.cpp
     )
 
     target_link_libraries(multi_functional_testing
@@ -371,7 +372,7 @@ if(BUILD_TESTS)
     )
 
     add_executable(sync_cfo_test
-        tests/sync_cfo_test.cpp
+        tests/mixed/sync_cfo_test.cpp
     )
 
     target_link_libraries(sync_cfo_test
@@ -383,5 +384,11 @@ if(BUILD_TESTS)
             project_warnings
 
     )
+
+    add_executable(calibration_channel_test
+        tests/mixed/calibration_channel_test.cpp
+    )
+
+
 
 endif()

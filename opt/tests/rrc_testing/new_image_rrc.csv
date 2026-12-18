@@ -1,0 +1,3 @@
+frequency_hz,sample_rate_hz,measured_db,expected_db,error_db,snr_db,response_model,status
+25000,2000000,0,0,0,44.9353,rrc_tx_rx,reliable
+37500,2000000,,,,,rrc_tx_rx,rx_error

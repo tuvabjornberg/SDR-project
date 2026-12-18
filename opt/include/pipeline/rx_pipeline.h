@@ -3,6 +3,7 @@
 #include "common/config.h"
 #include "mac/packet.h"
 #include "phy/filter.h"
+#include "phy/calibrate.h"
 #include "phy/synchronizer.h"
 
 #include <chrono>
@@ -63,6 +64,16 @@ class RxPipeline {
         return m_stats;
     }
 
+    std::vector<std::vector<std::complex<float>>>
+    preprocess(const std::vector<std::vector<std::complex<float>>>& captured);
+
+    void set_H(const H2x2& H) {
+        m_H = H;
+    }
+    const H2x2& H() const {
+        return m_H;
+    }
+
   private:
     std::vector<PacketStruct> demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
                                           const std::vector<Detection>& detections,
@@ -71,7 +82,8 @@ class RxPipeline {
                           std::vector<std::vector<std::complex<float>>>& separated,
                           const std::array<std::array<std::complex<float>, 2>, 2>& H);
 
-    std::vector<PacketStruct> decode_single_stream(const std::vector<std::complex<float>>& samples, std::size_t stream);
+    std::vector<PacketStruct> decode_single_stream(const std::vector<std::complex<float>>& samples,
+                                                   std::size_t stream);
 
     std::vector<std::vector<PacketStruct>> m_rejected; // header OK, checksum failed
     std::vector<std::size_t> m_detected;
@@ -83,4 +95,6 @@ class RxPipeline {
     bool m_fec_enabled;
     RRCFilter m_rrc_filter;
     std::vector<float> m_cached_taps;
+
+    H2x2 m_H{{{cf{1.f, 0.f}, cf{0.3f, 0.f}}, {cf{0.2f, 0.f}, cf{1.f, 0.f}}}}; // loopback default
 };

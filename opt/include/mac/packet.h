@@ -43,6 +43,7 @@ class Packet {
     PacketStruct build(const std::vector<uint8_t>& data, uint8_t flags, uint16_t sequence);
 
     std::optional<PacketStruct> parse(const std::vector<uint8_t>& raw_bits);
+    std::optional<PacketStruct> parse(const std::vector<uint8_t>& raw_bits, bool quiet);
     std::vector<uint8_t> packet_to_bits(const PacketStruct& packet);
 
   private:

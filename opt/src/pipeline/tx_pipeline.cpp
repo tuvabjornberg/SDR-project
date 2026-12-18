@@ -9,6 +9,7 @@
 
 #include <bitset>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -28,7 +29,10 @@ std::vector<std::vector<uint8_t>> TxPipeline::file_reader(const std::string& fil
 
     file.close();
 
-    data = jpegres::add_restart_markers(data);
+    const std::string extension = std::filesystem::path(filename).extension().string();
+    if (extension == ".jpg" || extension == ".jpeg") {
+        data = jpegres::add_restart_markers(data);
+    }
 
     std::vector<std::vector<uint8_t>> payloads;
 

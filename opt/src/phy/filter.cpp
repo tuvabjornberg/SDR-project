@@ -1,5 +1,6 @@
 #include "phy/filter.h"
 
+#include <algorithm>
 #include <cmath>
 
 #define GR_M_PI 3.14159265358979323846 /* pi */
@@ -60,6 +61,34 @@ std::vector<std::complex<float>> RRCFilter::filter(const std::vector<std::comple
                 sum += input[n - k] * taps[k];
         }
 
+        output[n] = sum;
+    }
+
+    return output;
+}
+
+std::vector<std::complex<float>> RRCFilter::filter_symmetric(
+    const std::vector<std::complex<float>>& input, const std::vector<float>& taps) {
+    if (taps.empty())
+        return {};
+    if (taps.size() % 2 == 0)
+        return filter(input, taps);
+
+    const std::size_t tap_count = taps.size();
+    const std::size_t center = tap_count / 2;
+    std::vector<std::complex<float>> padded(input.size() + 2 * (tap_count - 1));
+    std::copy(input.begin(), input.end(), padded.begin() + tap_count - 1);
+
+    std::vector<std::complex<float>> output(input.size() + tap_count - 1);
+    for (std::size_t n = 0; n < output.size(); ++n) {
+        std::complex<float> sum{};
+        for (std::size_t k = 0; k < center; ++k) {
+            const auto symmetric_tap = 0.5f * (taps[k] + taps[tap_count - 1 - k]);
+            const auto paired_samples = padded[tap_count - 1 + n - k] + padded[n + k];
+            sum += symmetric_tap * paired_samples;
+        }
+
+        sum += taps[center] * padded[tap_count - 1 + n - center];
         output[n] = sum;
     }
 

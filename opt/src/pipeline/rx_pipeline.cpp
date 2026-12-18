@@ -52,37 +52,90 @@ std::vector<uint8_t> RxPipeline::packet_to_msg(std::vector<PacketStruct> receive
 bool RxPipeline::zf_detect(const std::vector<std::vector<std::complex<float>>>& rx,
                            std::vector<std::vector<std::complex<float>>>& separated,
                            const std::array<std::array<std::complex<float>, 2>, 2>& H) {
-    if (rx.size() < 2 || rx[0].size() != rx[1].size()) {
+    using cd = std::complex<double>;
+
+    if (rx.size() != 2 || rx[0].size() != rx[1].size()) {
+        std::cerr << "[ZF] Expected exactly two equally sized RX channels\n";
         return false;
     }
 
-    const std::complex<float> determinant = H[0][0] * H[1][1] - H[0][1] * H[1][0];
+    cd h00{H[0][0].real(), H[0][0].imag()};
+    cd h01{H[0][1].real(), H[0][1].imag()};
+    cd h10{H[1][0].real(), H[1][0].imag()};
+    cd h11{H[1][1].real(), H[1][1].imag()};
 
-    if (std::abs(determinant) < 1e-6f) {
-        std::cerr << "[ERROR] Singular channel matrix\n";
+    for (const cd h : {h00, h01, h10, h11}) {
+        if (!std::isfinite(h.real()) || !std::isfinite(h.imag())) {
+            std::cerr << "[ZF] Channel matrix contains non-finite values\n";
+            return false;
+        }
+    }
+
+    const cd determinant = h00 * h11 - h01 * h10;
+    const double frobenius_sq = std::norm(h00) + std::norm(h01) + std::norm(h10) + std::norm(h11);
+    const double relative_det = std::abs(determinant) / (frobenius_sq + 1e-30);
+
+    std::cout << "[ZF] |det(H)|=" << std::abs(determinant)
+              << ", normalized determinant=" << relative_det << '\n';
+
+    if (relative_det < 1e-5) {
+        std::cerr << "[ZF] Channel matrix is singular or poorly conditioned\n";
         return false;
     }
 
-    const std::complex<float> inv_det = std::complex<float>{1.f, 0.f} / determinant;
-
-    const std::complex<float> h00 = H[1][1] * inv_det;
-    const std::complex<float> h01 = -H[0][1] * inv_det;
-    const std::complex<float> h10 = -H[1][0] * inv_det;
-    const std::complex<float> h11 = H[0][0] * inv_det;
+    const cd inv_det = cd{1.0, 0.0} / determinant;
+    const cd w00 = h11 * inv_det;
+    const cd w01 = -h01 * inv_det;
+    const cd w10 = -h10 * inv_det;
+    const cd w11 = h00 * inv_det;
 
     const std::size_t n = rx[0].size();
-
-    separated.resize(2);
-    separated[0].resize(n);
-    separated[1].resize(n);
+    separated.assign(2, std::vector<std::complex<float>>(n));
 
     for (std::size_t k = 0; k < n; ++k) {
-        separated[0][k] = h00 * rx[0][k] + h01 * rx[1][k];
-
-        separated[1][k] = h10 * rx[0][k] + h11 * rx[1][k];
+        const cd y0{rx[0][k].real(), rx[0][k].imag()};
+        const cd y1{rx[1][k].real(), rx[1][k].imag()};
+        const cd x0 = w00 * y0 + w01 * y1;
+        const cd x1 = w10 * y0 + w11 * y1;
+        separated[0][k] = {static_cast<float>(x0.real()), static_cast<float>(x0.imag())};
+        separated[1][k] = {static_cast<float>(x1.real()), static_cast<float>(x1.imag())};
     }
 
     return true;
+}
+
+
+std::vector<std::vector<std::complex<float>>>
+RxPipeline::preprocess(const std::vector<std::vector<std::complex<float>>>& captured_samples) {
+    constexpr double CFO_HZ = 1780.0;
+    const double w = -2.0 * M_PI * CFO_HZ / SAMPLE_FREQ;
+
+    std::vector<std::vector<std::complex<float>>> filtered(captured_samples.size());
+    for (std::size_t ch = 0; ch < captured_samples.size(); ++ch) {
+        const auto& in = captured_samples[ch];
+
+        auto t0 = std::chrono::steady_clock::now();
+
+        std::vector<std::complex<float>> corrected(in.size());
+        for (std::size_t n = 0; n < in.size(); ++n) {
+            const double ph = w * static_cast<double>(n);
+            corrected[n] = in[n] * std::complex<float>(std::cos(ph), std::sin(ph));
+        }
+
+        auto t1 = std::chrono::steady_clock::now();
+
+        RRCFilter rx_filter;
+        filtered[ch] = rx_filter.filter(
+            corrected, rx_filter.root_raised_cosine(GAIN, SAMPLE_FREQ, SYMBOL_RATE, ROLL_OFF_FACTOR,
+                                                    FILTER_SPAN * SAMPLES_PER_SYMBOL + 1));
+
+        auto t2 = std::chrono::steady_clock::now();
+
+        m_stats.timings.cfo_correction_ms +=
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        m_stats.timings.rrc_filter_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    }
+    return filtered;
 }
 
 std::vector<PacketStruct> RxPipeline::decode_packets(
@@ -97,51 +150,7 @@ RxPipeline::decode_packets(std::vector<std::vector<std::complex<float>>>& captur
     auto start = std::chrono::steady_clock::now();
     Synchronizer synchronizer(captured_samples.size());
 
-    // Coarse CFO correction. Both RX channels share one LO, so the same value applies to both.
-    // The per-packet estimate in the synchronizer only has to handle the residual.
-    constexpr double CFO_HZ = 1780.0;
-    const double w = -2.0 * M_PI * CFO_HZ / SAMPLE_FREQ;
-
-    std::vector<std::vector<std::complex<float>>> filtered;
-    filtered.resize(captured_samples.size());
-
-    for (std::size_t ch = 0; ch < captured_samples.size(); ++ch) {
-        const auto& in = captured_samples[ch];
-
-        auto t0 = std::chrono::steady_clock::now();
-
-        std::vector<std::complex<float>> corrected(in.size());
-        for (std::size_t n = 0; n < in.size(); ++n) {
-            const double ph = w * static_cast<double>(n);
-            corrected[n] = in[n] * std::complex<float>(std::cos(ph), std::sin(ph));
-        }
-
-        auto t1 = std::chrono::steady_clock::now();
-
-        if (m_filter_mode == RxFilterMode::SoftwareRrc) {
-            if (m_cache_taps) {
-                const auto normalized_tap_count =
-                    static_cast<std::size_t>(m_tap_count | 1);
-                if (m_cached_taps.size() != normalized_tap_count) {
-                    m_cached_taps = m_rrc_filter.root_raised_cosine(
-                        GAIN, SAMPLE_FREQ, SYMBOL_RATE, ROLL_OFF_FACTOR, m_tap_count);
-                }
-                filtered[ch] = m_rrc_filter.filter_symmetric(corrected, m_cached_taps);
-            } else {
-                const auto taps = m_rrc_filter.root_raised_cosine(
-                    GAIN, SAMPLE_FREQ, SYMBOL_RATE, ROLL_OFF_FACTOR, m_tap_count);
-                filtered[ch] = m_rrc_filter.filter(corrected, taps);
-            }
-        } else {
-            filtered[ch] = std::move(corrected);
-        }
-
-        auto t2 = std::chrono::steady_clock::now();
-
-        m_stats.timings.cfo_correction_ms +=
-            std::chrono::duration<double, std::milli>(t1 - t0).count();
-        m_stats.timings.rrc_filter_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
-    }
+    std::vector<std::vector<std::complex<float>>> filtered = preprocess(captured_samples);
 
     // ZF HERE
 
@@ -152,28 +161,15 @@ RxPipeline::decode_packets(std::vector<std::vector<std::complex<float>>>& captur
 
     if (mu) {
         received_packets.resize(2);
-        using cf = std::complex<float>;
-        // std::array<std::array<cf, 2>, 2> H{
-        //     {{cf{1.0f, 0.0f}, cf{0.3f, 0.0f}}, {cf{0.2f, 0.0f}, cf{1.0f, 0.0f}}}}; //TODO: should
-        //     not be hardcoded, instead estimated
-        std::array<std::array<cf, 2>, 2> H{
-            {{
-                 cf{0.8f, 0.6f},                                  // h00 = 1.0 * e^(j·0.644)
-                 std::polar(0.3f, static_cast<float>(M_PI / 3.0)) // h01 = 0.3 * e^(jπ/3)
-             },
-             {
-                 std::polar(0.2f, static_cast<float>(-M_PI / 4.0)), // h10 = 0.2 * e^(-jπ/4)
-                 std::polar(1.0f, static_cast<float>(M_PI / 6.0))   // h11 = 1.0 * e^(jπ/6)
-             }}};
 
         std::vector<std::vector<std::complex<float>>> separated;
 
-        if (!zf_detect(filtered, separated, H)) {
-            // return {};
+        if (!zf_detect(filtered, separated, m_H)) {
             return received_packets;
         }
 
-        for (size_t i = 0; i < received_packets.size(); i++) {
+        for (std::size_t i = 0; i < separated.size(); ++i) {
+            std::cout << "[ZF] Decoding separated stream " << i << '\n';
             received_packets[i] = decode_single_stream(separated[i], i);
         }
     } else {
@@ -233,7 +229,7 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
     for (const auto& detection : detections) {
         std::cout << "[RX][SYNC-DIAG] offset=" << detection.offset << " metric= " 
                   << detection.metric << " residual_cfo_hz=" << detection.cfo_hz << '\n';
-        if (detection.offset >= n_samples) {
+        if (detection.offset >= n_samples || filtered.size() > detection.g.size()) {
             ++m_stats.invalid_offsets;
             continue;
         }
@@ -243,15 +239,14 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
 
         // Maximal-ratio combining: weight each channel by conj(g) (its gain and phase estimated
         // on the preamble), after removing the residual CFO rotation.
-        const double gain_norm = [&]() {
-            double norm = 0.0;
-
-            for (std::size_t ch = 0; ch < filtered.size(); ch++) {
-                norm += std::norm(detection.g[ch]);
-            }
-
-            return norm + 1e-30;
-        }();
+        double gain_norm = 0.0;
+        for (const auto& gain : detection.g) {
+            gain_norm += std::norm(gain);
+        }
+        if (!std::isfinite(gain_norm) || gain_norm < 1e-20) {
+            ++m_stats.invalid_offsets;
+            continue;
+        }
 
         for (std::size_t n = 0; n < combined.size(); ++n) {
             std::complex<double> sum{};
@@ -401,11 +396,11 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
         auto t1 = std::chrono::steady_clock::now();
         auto t2 = std::chrono::steady_clock::now();
 
-        if (parsed_packet->valid) {
-            m_stats.packets_decoded++;
-        } else {
+        if (!parsed_packet.has_value() || !parsed_packet->valid) {
             ++m_stats.parse_failures;
-            m_rejected[stream].push_back(*parsed_packet);
+            if (parsed_packet.has_value()) {
+                m_rejected[stream].push_back(*parsed_packet);
+            }
             continue;
         }
 
@@ -413,6 +408,7 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
             std::chrono::duration<double, std::milli>(t1 - t0).count();
         m_stats.timings.parsing_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
 
+        ++m_stats.packets_decoded;
         received_packets.push_back(*parsed_packet);
     }
 
