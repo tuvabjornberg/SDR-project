@@ -1,9 +1,11 @@
 #pragma once
-// #include "common/config.h"
+#include "common/config.h"
 #include "common/jpeg.h"
 #include "iq_recording.h"
 #include "mac/packet.h"
+#include "phy/fec.h"
 #include "pipeline/rx_pipeline.h"
+#include "pipeline/tx_pipeline.h"
 #include "radio/receiver.h"
 #include "radio/transmitter.h"
 
@@ -15,6 +17,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <optional>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <sys/resource.h>
 #include <unordered_map>
@@ -44,6 +50,20 @@ struct TestConfig {
     std::size_t TAIL = 400;
 
     std::string input_file = "";
+
+    TxFilterMode tx_filter_mode = TxFilterMode::SoftwareRrc;
+    RxFilterMode rx_filter_mode = RxFilterMode::SoftwareRrc;
+    int taps = TAPS;
+    bool cache_rrc_taps = false;
+    bool fec_enabled = true;
+    bool random_payload = false;
+    uint32_t loopback_seed = 987654;
+    std::optional<double> loopback_awgn_snr_db;
+    std::size_t loopback_isi_delay = 0;
+    double loopback_isi_gain = 0.25;
+    bool loopback_isi_gain_set = false;
+    std::string rrc_response_csv;
+    std::string fpga_path;
 };
 
 struct SdrDevices {
@@ -110,6 +130,21 @@ inline std::vector<uint8_t> make_test_payload(std::size_t sequence, std::size_t 
         payload[i] = static_cast<uint8_t>((sequence + i) & 0xFF);
     }
 
+    return payload;
+}
+
+inline std::vector<uint8_t> make_random_test_payload(std::size_t sequence,
+                                                     std::size_t payload_size,
+                                                     std::size_t stream = 0) {
+    const auto seed = static_cast<uint32_t>(sequence * 0x9e3779b9U) ^
+                      static_cast<uint32_t>(stream * 0x85ebca6bU) ^ 0xa341316cU;
+    std::mt19937 generator(seed);
+    std::uniform_int_distribution<unsigned int> byte_distribution(0, 255);
+
+    std::vector<uint8_t> payload(payload_size);
+    for (auto& byte : payload) {
+        byte = static_cast<uint8_t>(byte_distribution(generator));
+    }
     return payload;
 }
 
@@ -573,7 +608,8 @@ inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& c
             std::fill(in[1].begin(), in[1].end(), std::complex<float>{});
     }
 
-    RxPipeline rx_pipeline;
+    RxPipeline rx_pipeline(config.rx_filter_mode, config.taps, config.cache_rrc_taps,
+                           config.fec_enabled);
 
     std::cout << "Decoding packets started" << std::endl;
     const auto received_packets = rx_pipeline.decode_packets(in, config.mu);
@@ -664,6 +700,15 @@ inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& c
                                   : parse_failures;
         info.invalid_seq = invalid_seq;
 
+        if (config.mode == "siso" || config.mu || (use0 && use1)) {
+            info.timings.cfo_correction_ms = rx_stats.timings.cfo_correction_ms;
+            info.timings.rrc_filter_ms = rx_stats.timings.rrc_filter_ms;
+            info.timings.synchronization_ms = rx_stats.timings.synchronization_ms;
+            info.timings.demodulation_ms = rx_stats.timings.demodulation_ms;
+            info.timings.parsing_ms = rx_stats.timings.parsing_ms;
+            info.timings.total_ms = rx_stats.timings.total_ms;
+        }
+
         std::string output_dir =
             config.record ? "tests/recordings/" + config.label : config.out_dir;
         const RunSummary s = write_results(output_dir, info, per_seq);
@@ -721,14 +766,6 @@ inline void evaluate(const char* name, bool use0, bool use1, const TestConfig& c
         }
     }
     if (config.mode == "siso" || config.mu || (use0 && use1)) {
-
-        info.timings.cfo_correction_ms = rx_stats.timings.cfo_correction_ms;
-        info.timings.rrc_filter_ms = rx_stats.timings.rrc_filter_ms;
-        info.timings.synchronization_ms = rx_stats.timings.synchronization_ms;
-        info.timings.demodulation_ms = rx_stats.timings.demodulation_ms;
-        info.timings.parsing_ms = rx_stats.timings.parsing_ms;
-        info.timings.total_ms = rx_stats.timings.total_ms;
-
         std::cout << "Time for CFO correction:   " << info.timings.cfo_correction_ms << " ms\n";
         std::cout << "Time for filter:             " << info.timings.rrc_filter_ms << " ms\n";
         std::cout << "Time for synchronization:    " << info.timings.synchronization_ms << " ms\n";
@@ -798,7 +835,7 @@ inline void print_options(Node node) {
     switch (node) {
     case Node::TX:
         std::cout << "Usage: ./transmitter --tx-serial <TX_SERIAL> "
-                     "--tx-channels <NUMBER> --input <FILEPATH or NUMBER>\n";
+                     "--tx-channels <NUMBER> --input <FILEPATH or NUMBER> [--fpga <FILEPATH>]\n";
         break;
 
     case Node::RX:
@@ -831,6 +868,7 @@ inline void print_options(Node node) {
         print_option("--input <FILEPATH or NUMBER>",
                      "The filepath to the input file to transmit (.txt or .jpeg/.jpg) or the "
                      "number of packets sent from a synthetic counter as data");
+        print_option("--fpga <filepath>", "Load this FPGA image instead of UHD's default");
         break;
 
     case Node::RX:
@@ -844,11 +882,18 @@ inline void print_options(Node node) {
         print_option("--label <TEXT>", "Experiment name stored in every CSV row");
         print_option("--input <NUMBER>",
                      "The number of packets transmitted, will decide capture time");
+        print_option("--fpga <filepath>", "Load this FPGA image instead of UHD's default");
         break;
 
     case Node::TXRX:
         print_option("--loopback", "Run a loopback test without SDR hardware");
         print_option("--loopback-noise", "Run loopback test with added noise");
+        print_option("--no-fec", "Disable forward-error correction for baseline comparison");
+        print_option("--random-payload", "Use deterministic random payload bytes in synthetic runs");
+        print_option("--awgn-db <SNR>", "Add deterministic-seed AWGN at this loopback SNR in dB");
+        print_option("--seed <INTEGER>", "Set the loopback AWGN seed (default: 987654)");
+        print_option("--isi-delay <SAMPLES>", "Add a delayed echo in loopback to model ISI");
+        print_option("--isi-gain <0..1>", "Delayed echo amplitude (default: 0.25)");
         print_option("--mu",
                      "Multi-user mode, Base station = TX node, User = RX node, needs 2 SDRs");
         print_option("--replay <FILEPATH>", "Run a replay test of recorded IQ-samples, without SDR "
@@ -872,6 +917,12 @@ inline void print_options(Node node) {
                      "available for mu mode) or the "
                      "number of packets sent from a synthetic counter as data");
         print_option("--output <FILEPATH>", "Output directory (default: tests/outlog)");
+        print_option("--no-tx-rrc", "Bypass the software TX RRC filter");
+        print_option("--no-rx-rrc", "Bypass the software RX RRC filter");
+        print_option("--taps <NUMBER>", "Odd number of taps for software TX/RX RRC filters (default: " +
+                              std::to_string(TAPS) + ")");
+        print_option("--cache-rrc", "Cache RRC coefficients instead of recalculating them");
+        print_option("--fpga <filepath>", "Load this FPGA image instead of UHD's default");
         break;
     }
 
@@ -933,6 +984,84 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
             }
         } else if (arg == "--output" && i + 1 < argc) {
             options.out_dir = argv[++i];
+        } else if (arg == "--no-tx-rrc") {
+            options.tx_filter_mode = TxFilterMode::Bypass;
+        } else if (arg == "--no-rx-rrc") {
+            options.rx_filter_mode = RxFilterMode::Bypass;
+        } else if (arg == "--taps" && i + 1 < argc && node == Node::TXRX) {
+            const std::string value = argv[++i];
+            try {
+                std::size_t parsed = 0;
+                const int taps = std::stoi(value, &parsed);
+                if (parsed != value.size() || taps <= 0 || taps % 2 == 0) {
+                    std::cerr << "--taps must be a positive odd integer\n";
+                    return false;
+                }
+                options.taps = taps;
+            } catch (const std::exception&) {
+                std::cerr << "--taps must be a positive odd integer\n";
+                return false;
+            }
+        } else if (arg == "--cache-rrc" && node == Node::TXRX) {
+            options.cache_rrc_taps = true;
+        } else if (arg == "--no-fec" && node == Node::TXRX) {
+            options.fec_enabled = false;
+        } else if (arg == "--random-payload" && node == Node::TXRX) {
+            options.random_payload = true;
+        } else if (arg == "--seed" && i + 1 < argc && node == Node::TXRX) {
+            try {
+                const auto seed = std::stoull(argv[++i]);
+                if (seed > std::numeric_limits<uint32_t>::max()) {
+                    throw std::out_of_range("seed out of range");
+                }
+                options.loopback_seed = static_cast<uint32_t>(seed);
+            } catch (const std::exception&) {
+                std::cerr << "--seed must be an integer from 0 to "
+                          << std::numeric_limits<uint32_t>::max() << '\n';
+                return false;
+            }
+        } else if (arg == "--awgn-db" && i + 1 < argc && node == Node::TXRX) {
+            const std::string value = argv[++i];
+            try {
+                std::size_t parsed = 0;
+                const double snr_db = std::stod(value, &parsed);
+                if (parsed != value.size() || !std::isfinite(snr_db))
+                    throw std::invalid_argument("SNR must be finite");
+                options.loopback_awgn_snr_db = snr_db;
+            } catch (const std::exception&) {
+                std::cerr << "--awgn-db must be a finite number\n";
+                return false;
+            }
+        } else if (arg == "--isi-delay" && i + 1 < argc && node == Node::TXRX) {
+            const std::string value = argv[++i];
+            try {
+                std::size_t parsed = 0;
+                const auto delay = std::stoull(value, &parsed);
+                if (parsed != value.size() || value.empty() || value.front() == '-' || delay == 0 ||
+                    delay > std::numeric_limits<std::size_t>::max()) {
+                    std::cerr << "--isi-delay must be a positive sample count\n";
+                    return false;
+                }
+                options.loopback_isi_delay = static_cast<std::size_t>(delay);
+            } catch (const std::exception&) {
+                std::cerr << "--isi-delay must be a positive sample count\n";
+                return false;
+            }
+        } else if (arg == "--isi-gain" && i + 1 < argc && node == Node::TXRX) {
+            const std::string value = argv[++i];
+            try {
+                std::size_t parsed = 0;
+                const double gain = std::stod(value, &parsed);
+                if (parsed != value.size() || !std::isfinite(gain) || gain < 0.0 || gain > 1.0)
+                    throw std::invalid_argument("echo gain must be between zero and one");
+                options.loopback_isi_gain = gain;
+                options.loopback_isi_gain_set = true;
+            } catch (const std::exception&) {
+                std::cerr << "--isi-gain must be between zero and one\n";
+                return false;
+            }
+        } else if (arg == "--fpga" && i + 1 < argc) {
+            options.fpga_path = argv[++i];
         } else {
             std::cerr << "Unknown or incomplete argument: " << arg << '\n';
             print_options(node);
@@ -970,6 +1099,19 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
                                                 : (options.rx_channels == 1 ? "miso" : "mimo");
     }
 
+    const bool loopback_impairments = options.loopback_awgn_snr_db.has_value() ||
+                                      options.loopback_isi_delay > 0 ||
+                                      options.loopback_isi_gain_set;
+    if (loopback_impairments && options.mode != "loopback" &&
+        options.mode != "loopback-noise") {
+        std::cerr << "AWGN and ISI options require --loopback or --loopback-noise\n";
+        return false;
+    }
+    if (options.loopback_isi_gain_set && options.loopback_isi_delay == 0) {
+        std::cerr << "--isi-gain requires --isi-delay\n";
+        return false;
+    }
+
     if (options.record) {
         options.out_dir = "tests/recordings/" + options.label;
     }
@@ -980,8 +1122,14 @@ inline bool parse_arguments(int argc, char** argv, TestConfig& options, Node nod
 }
 
 inline double capture_time(TestConfig& config) {
+    FecCodec fec;
+    const std::size_t packet_bits =
+        config.fec_enabled
+            ? PREAMBLE_SIZE + fec.encoded_size(HEADER_SIZE) +
+                  fec.encoded_size(config.payload_size * 8 + CHECKSUM_SIZE)
+            : MIN_PACKET_SIZE + config.payload_size * 8;
     const double per_packet_s = (config.LEAD_IN + config.TAIL) / double(SAMPLE_FREQ) +
-                                (MIN_PACKET_SIZE + config.payload_size * 8) / double(SYMBOL_RATE) +
+                                packet_bits / double(SYMBOL_RATE) +
                                 TX_DELAY_MS / 1000.0;
     std::cout << "Capture time: " << config.num_packets * per_packet_s * 2.8 + 2.0 << " s"
               << std::endl;

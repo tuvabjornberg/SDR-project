@@ -70,9 +70,13 @@ Receiver::Receiver(uhd::usrp::multi_usrp::sptr usrp, std::size_t num_rx_channels
     m_rx_streamer = m_usrp->get_rx_stream(stream_args);
 }
 
-Receiver::Receiver(std::string serial, std::size_t num_rx_channels)
+Receiver::Receiver(std::string serial, std::size_t num_rx_channels,
+                   const std::string& fpga_path)
     : m_num_rx_channels(num_rx_channels) {
-    uhd::usrp::multi_usrp::sptr usrp = uhd::usrp::multi_usrp::make("serial=" + serial);
+    std::string args = "serial=" + serial;
+    if (!fpga_path.empty())
+        args += ",fpga=" + fpga_path;
+    uhd::usrp::multi_usrp::sptr usrp = uhd::usrp::multi_usrp::make(args);
     m_usrp = usrp;
 
     std::cout << boost::format("Lock mboard clocks: %f") % RX_REF << std::endl;

@@ -4,7 +4,6 @@ import re
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import seaborn as sns
 
 import os
 
@@ -606,6 +605,68 @@ def test():
     plot_distance_comparison(p, args.variant, args.keep_misattributed)
     plt.show()
 
+def plot_filter_response(csv_path, filter_name):
+    min_snr_db = 20.0
+    cutoff_db = -3.0
+    data = pd.read_csv(csv_path)
+    required = {"frequency_hz", "measured_db", "expected_db", "response_model"}
+    missing = required.difference(data.columns)
+    if missing:
+        raise SystemExit(f"Missing columns in {csv_path}: {', '.join(sorted(missing))}")
+
+    data = data.sort_values("frequency_hz")
+    figure, axis = plt.subplots(figsize=(10, 6))
+
+    def expected_3db_cutoff_hz(group):
+        expected = group[["frequency_hz", "expected_db"]].dropna().sort_values("frequency_hz")
+        frequencies = expected["frequency_hz"].to_numpy(dtype=float)
+        response = expected["expected_db"].to_numpy(dtype=float)
+        for index in range(1, len(response)):
+            if response[index - 1] > cutoff_db >= response[index]:
+                fraction = (cutoff_db - response[index - 1]) / (
+                    response[index] - response[index - 1]
+                )
+                return frequencies[index - 1] + fraction * (
+                    frequencies[index] - frequencies[index - 1]
+                )
+        return None
+
+    for model, group in data.groupby("response_model"):
+        expected_group = group
+        if "status" in group.columns:
+            expected_only = group[group["status"] == "expected_only"]
+            if not expected_only.empty:
+                expected_group = expected_only
+        expected_group = expected_group.dropna(subset=["expected_db"]).sort_values("frequency_hz")
+        expected_x = expected_group["frequency_hz"] / 1e3
+        axis.plot(expected_x, expected_group["expected_db"], linestyle="--",
+                  label=f"{model} expected")
+        x = group["frequency_hz"] / 1e3
+        has_snr = "snr_db" in group.columns
+        reliable = group["snr_db"] >= min_snr_db if has_snr else pd.Series(True, index=group.index)
+        reliable &= group["measured_db"].notna()
+        below_threshold = group["measured_db"].notna() & ~reliable
+        if reliable.any():
+            axis.plot(x[reliable], group.loc[reliable, "measured_db"], linestyle="-",
+                      marker="o", label=f"{model} measured (SNR >= {min_snr_db:g} dB)")
+
+        cutoff_hz = expected_3db_cutoff_hz(expected_group)
+        if cutoff_hz is not None:
+            axis.axvline(cutoff_hz / 1e3, color="darkorange", linestyle=":", linewidth=1.2,
+                         label=f"{model} -3 dB cutoff")
+
+    axis.set_xlabel("Frequency (kHz)")
+    axis.set_ylabel("Relative response (dB)")
+    axis.set_title(f"{filter_name} filter response")
+    axis.legend()
+    axis.grid(True, alpha=0.3)
+    figure.tight_layout()
+
+    name = os.path.splitext(os.path.basename(csv_path))[0]
+    save_fig(figure, f"{name}_response")
+    print(f"Saved plot to {PLOT_DIR}/{name}_response.png")
+    plt.show()
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out_dir", nargs="?", default="results/two_comp")
@@ -613,7 +674,17 @@ def main():
     ap.add_argument("--run", default="latest", help="run id, or 'latest' (default)")
     ap.add_argument("--variant", help="variant for the per-packet plots")
     ap.add_argument("--sweep", help="column to sweep over across runs")
+    response_options = ap.add_mutually_exclusive_group()
+    response_options.add_argument("--rrc-response", metavar="CSV", help="plot an RRC response CSV")
+    response_options.add_argument("--fir-response", metavar="CSV", help="plot an FIR response CSV")
     args = ap.parse_args()
+
+    if args.rrc_response:
+        plot_filter_response(args.rrc_response, "RRC")
+        return True
+    if args.fir_response:
+        plot_filter_response(args.fir_response, "FIR")
+        return True
 
     summary, packets, bits = load(args.out_dir)
 
@@ -658,6 +729,7 @@ def main():
     plot_bit_error_bursts_all(bv_all)
 
     plt.show()
+    return False
 
 def finish(fig, name, save_dir):
     fig.tight_layout()
@@ -855,6 +927,6 @@ def plot_additional_summary_plots():
     )
 
 if __name__ == "__main__":
-    main()
-    test()
-    plot_additional_summary_plots()
+    if not main():
+        test()
+        plot_additional_summary_plots()

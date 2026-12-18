@@ -2,6 +2,7 @@
 
 #include "common/config.h"
 #include "common/jpeg.h"
+#include "phy/fec.h"
 #include "phy/filter.h"
 #include "phy/modulator.h"
 // #include "pipeline/rx_pipeline.h"
@@ -40,9 +41,11 @@ std::vector<std::vector<uint8_t>> TxPipeline::file_reader(const std::string& fil
     return payloads;
 }
 
-std::vector<std::complex<float>> TxPipeline::generate_samples(const std::vector<uint8_t>& payload) {
+std::vector<std::complex<float>> TxPipeline::generate_samples(
+    const std::vector<uint8_t>& payload, TxFilterMode filter_mode, int tap_count,
+    bool cache_taps, bool fec_enabled) {
     Modulator modulator;
-    RRCFilter tx_filter;
+    FecCodec fec;
 
     auto packets = m_builder.build(payload, 0);
 
@@ -65,13 +68,42 @@ std::vector<std::complex<float>> TxPipeline::generate_samples(const std::vector<
                   << std::endl;
 #endif
 
-        auto bits = m_builder.packet_to_bits(packet);
+        const auto packet_bits = m_builder.packet_to_bits(packet);
+        std::vector<uint8_t> bits;
+        if (fec_enabled) {
+            bits.insert(bits.end(), packet_bits.begin(), packet_bits.begin() + PREAMBLE_SIZE);
 
-        auto samples = modulator.bpsk_modulate(bits, SAMPLES_PER_SYMBOL);
+            const auto header_begin = packet_bits.begin() + PREAMBLE_SIZE;
+            const auto header_end = header_begin + HEADER_SIZE;
+            const auto encoded_header = fec.encode(std::vector<uint8_t>(header_begin, header_end));
+            const auto interleaved_header = fec.interleave(encoded_header);
+            bits.insert(bits.end(), interleaved_header.begin(), interleaved_header.end());
 
-        samples = tx_filter.filter(
-            samples, tx_filter.root_raised_cosine(GAIN, SAMPLE_FREQ, SYMBOL_RATE, ROLL_OFF_FACTOR,
-                                                  FILTER_SPAN * SAMPLES_PER_SYMBOL + 1));
+            const auto encoded_body = fec.encode(std::vector<uint8_t>(header_end, packet_bits.end()));
+            const auto interleaved_body = fec.interleave(encoded_body);
+            bits.insert(bits.end(), interleaved_body.begin(), interleaved_body.end());
+        } else {
+            bits = packet_bits;
+        }
+
+        auto samples = filter_mode == TxFilterMode::SoftwareRrc
+                   ? modulator.bpsk_modulate_impulse_upsampled(bits, SAMPLES_PER_SYMBOL)
+                   : modulator.bpsk_modulate(bits, SAMPLES_PER_SYMBOL);
+
+        if (filter_mode == TxFilterMode::SoftwareRrc) {
+            if (cache_taps) {
+                const auto normalized_tap_count = static_cast<std::size_t>(tap_count | 1);
+                if (m_cached_taps.size() != normalized_tap_count) {
+                    m_cached_taps = m_rrc_filter.root_raised_cosine(
+                        GAIN, SAMPLE_FREQ, SYMBOL_RATE, ROLL_OFF_FACTOR, tap_count);
+                }
+                samples = m_rrc_filter.filter_symmetric(samples, m_cached_taps);
+            } else {
+                const auto taps = m_rrc_filter.root_raised_cosine(
+                    GAIN, SAMPLE_FREQ, SYMBOL_RATE, ROLL_OFF_FACTOR, tap_count);
+                samples = m_rrc_filter.filter(samples, taps);
+            }
+        }
 
         normalize(samples);
 

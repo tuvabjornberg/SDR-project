@@ -16,6 +16,8 @@ int main(int argc, char** argv) {
 
     std::cout << "TX serial:     " << config.tx_serial << std::endl;
     std::cout << "TX channels:   " << config.tx_channels << std::endl;
+    std::cout << "FPGA image:    "
+              << (config.fpga_path.empty() ? "UHD default" : config.fpga_path) << std::endl;
     std::cout << "Packets:       " << config.num_packets << std::endl;
     std::cout << "Payload size:  " << config.payload_size << " bytes" << std::endl;
 
@@ -24,7 +26,7 @@ int main(int argc, char** argv) {
     }
     
     // Initialize TX SDR only
-    auto tx = std::make_unique<Transmitter>(config.tx_serial, config.tx_channels);
+    auto tx = std::make_unique<Transmitter>(config.tx_serial, config.tx_channels, config.fpga_path);
 
     TxPipeline tx_pipeline;
 
@@ -48,7 +50,7 @@ int main(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
 
     for (std::size_t i = 0; i < transmitted_payloads.size(); ++i) {
-        auto samples = tx_pipeline.generate_samples(transmitted_payloads[i]);
+        auto samples = tx_pipeline.generate_samples(transmitted_payloads[i], config.tx_filter_mode);
 
         if (samples.empty()) {
             std::cerr << "[ERROR] TX generated no samples\n";

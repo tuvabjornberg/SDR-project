@@ -21,7 +21,8 @@ class Receiver {
   public:
     Receiver(std::size_t num_rx_channels);
     Receiver(uhd::usrp::multi_usrp::sptr usrp, std::size_t num_rx_channels);
-    Receiver(std::string serial, std::size_t num_rx_channels);
+    Receiver(std::string serial, std::size_t num_rx_channels,
+             const std::string& fpga_path = "");
 
     RxChunk receive(std::size_t num_samples);
 

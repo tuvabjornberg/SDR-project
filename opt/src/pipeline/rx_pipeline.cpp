@@ -3,6 +3,7 @@
 // #include "common/config.h"
 #include "mac/packet.h"
 #include "mac/preamble.h"
+#include "phy/fec.h"
 #include "phy/filter.h"
 #include "phy/modulator.h"
 
@@ -13,6 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
+#include <optional>
+#include <utility>
 #include <vector>
 
 std::size_t count_bits(uint32_t value) {
@@ -25,6 +29,10 @@ std::size_t count_bits(uint32_t value) {
 
     return count;
 }
+
+RxPipeline::RxPipeline(RxFilterMode filter_mode, int tap_count, bool cache_taps, bool fec_enabled)
+        : m_filter_mode(filter_mode), m_tap_count(tap_count), m_cache_taps(cache_taps),
+            m_fec_enabled(fec_enabled) {}
 
 std::vector<uint8_t> RxPipeline::packet_to_msg(std::vector<PacketStruct> received_packets) {
     std::vector<uint8_t> received_message;
@@ -77,6 +85,12 @@ bool RxPipeline::zf_detect(const std::vector<std::vector<std::complex<float>>>& 
     return true;
 }
 
+std::vector<PacketStruct> RxPipeline::decode_packets(
+    std::vector<std::vector<std::complex<float>>>& captured_samples) {
+    auto streams = decode_packets(captured_samples, false);
+    return streams.empty() ? std::vector<PacketStruct>{} : std::move(streams.front());
+}
+
 std::vector<std::vector<PacketStruct>>
 RxPipeline::decode_packets(std::vector<std::vector<std::complex<float>>>& captured_samples,
                            bool mu) {
@@ -104,10 +118,23 @@ RxPipeline::decode_packets(std::vector<std::vector<std::complex<float>>>& captur
 
         auto t1 = std::chrono::steady_clock::now();
 
-        RRCFilter rx_filter;
-        filtered[ch] = rx_filter.filter(
-            corrected, rx_filter.root_raised_cosine(GAIN, SAMPLE_FREQ, SYMBOL_RATE, ROLL_OFF_FACTOR,
-                                                    FILTER_SPAN * SAMPLES_PER_SYMBOL + 1));
+        if (m_filter_mode == RxFilterMode::SoftwareRrc) {
+            if (m_cache_taps) {
+                const auto normalized_tap_count =
+                    static_cast<std::size_t>(m_tap_count | 1);
+                if (m_cached_taps.size() != normalized_tap_count) {
+                    m_cached_taps = m_rrc_filter.root_raised_cosine(
+                        GAIN, SAMPLE_FREQ, SYMBOL_RATE, ROLL_OFF_FACTOR, m_tap_count);
+                }
+                filtered[ch] = m_rrc_filter.filter_symmetric(corrected, m_cached_taps);
+            } else {
+                const auto taps = m_rrc_filter.root_raised_cosine(
+                    GAIN, SAMPLE_FREQ, SYMBOL_RATE, ROLL_OFF_FACTOR, m_tap_count);
+                filtered[ch] = m_rrc_filter.filter(corrected, taps);
+            }
+        } else {
+            filtered[ch] = std::move(corrected);
+        }
 
         auto t2 = std::chrono::steady_clock::now();
 
@@ -181,6 +208,7 @@ std::vector<PacketStruct>
 RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
                         const std::vector<Detection>& detections, std::size_t stream) {
     Packet builder;
+    FecCodec fec;
     Demodulator demodulator;
     std::vector<PacketStruct> received_packets;
 
@@ -195,9 +223,16 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
         n_samples = std::min(n_samples, channel.size());
     }
 
-    const std::size_t max_samples = (MIN_PACKET_SIZE + MAX_PAYLOAD_SIZE * 8) * SAMPLES_PER_SYMBOL;
+    const std::size_t max_packet_bits =
+        m_fec_enabled
+            ? PREAMBLE_SIZE + fec.encoded_size(HEADER_SIZE) +
+                  fec.encoded_size(MAX_PAYLOAD_SIZE * 8 + CHECKSUM_SIZE)
+            : MIN_PACKET_SIZE + MAX_PAYLOAD_SIZE * 8;
+    const std::size_t max_samples = max_packet_bits * SAMPLES_PER_SYMBOL;
 
     for (const auto& detection : detections) {
+        std::cout << "[RX][SYNC-DIAG] offset=" << detection.offset << " metric= " 
+                  << detection.metric << " residual_cfo_hz=" << detection.cfo_hz << '\n';
         if (detection.offset >= n_samples) {
             ++m_stats.invalid_offsets;
             continue;
@@ -211,7 +246,7 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
         const double gain_norm = [&]() {
             double norm = 0.0;
 
-            for (std::size_t ch = 0; ch < filtered.size(); ++ch) {
+            for (std::size_t ch = 0; ch < filtered.size(); ch++) {
                 norm += std::norm(detection.g[ch]);
             }
 
@@ -231,11 +266,139 @@ RxPipeline::demod_parse(std::vector<std::vector<std::complex<float>>>& filtered,
         }
 
         auto t0 = std::chrono::steady_clock::now();
-        auto bits = demodulator.bpsk_demodulate(combined, SAMPLES_PER_SYMBOL, 0);
+        std::vector<uint8_t> bits;
+        std::optional<PacketStruct> parsed_packet;
+        std::size_t selected_phase = 0;
+
+        if (m_fec_enabled) {
+            FecDecodeDiagnostics selected_header_diagnostics;
+            FecDecodeDiagnostics selected_body_diagnostics;
+            double best_valid_metric = std::numeric_limits<double>::infinity();
+
+            const std::size_t coded_header_size = fec.encoded_size(HEADER_SIZE);
+            const std::size_t body_start = PREAMBLE_SIZE + coded_header_size;
+
+            for (std::size_t phase = 0; phase < SAMPLES_PER_SYMBOL; ++phase) {
+                const auto soft_bits =
+                    demodulator.bpsk_demodulate_soft(combined, SAMPLES_PER_SYMBOL, phase);
+                if (soft_bits.size() < body_start) {
+                    continue;
+                }
+
+                const std::vector<float> interleaved_header(soft_bits.begin() + PREAMBLE_SIZE,
+                                                            soft_bits.begin() + body_start);
+                const auto coded_header = fec.deinterleave_soft(interleaved_header);
+                const auto header_diagnostics =
+                    fec.decode_soft_detailed(coded_header, HEADER_SIZE);
+                const auto& header_bits = header_diagnostics.decoded;
+
+                uint32_t length_flags = 0;
+                for (std::size_t bit = 16; bit < HEADER_SIZE; ++bit) {
+                    length_flags = (length_flags << 1) | header_bits[bit];
+                }
+                const std::size_t payload_length = length_flags >> 4;
+                if (payload_length > MAX_PAYLOAD_SIZE) {
+                    continue;
+                }
+
+                const std::size_t body_bit_count = payload_length * 8 + CHECKSUM_SIZE;
+                const std::size_t coded_body_size = fec.encoded_size(body_bit_count);
+                if (soft_bits.size() - body_start < coded_body_size) {
+                    continue;
+                }
+
+                const std::vector<float> interleaved_body(
+                    soft_bits.begin() + body_start,
+                    soft_bits.begin() + body_start + coded_body_size);
+                const auto coded_body = fec.deinterleave_soft(interleaved_body);
+                const auto body_diagnostics =
+                    fec.decode_soft_detailed(coded_body, body_bit_count);
+                const auto& body_bits = body_diagnostics.decoded;
+
+                std::vector<uint8_t> candidate_bits;
+                candidate_bits.reserve(PREAMBLE_SIZE + HEADER_SIZE + body_bits.size());
+                for (std::size_t bit = 0; bit < PREAMBLE_SIZE; ++bit) {
+                    candidate_bits.push_back(soft_bits[bit] >= 0.0f ? 1 : 0);
+                }
+                candidate_bits.insert(candidate_bits.end(), header_bits.begin(), header_bits.end());
+                candidate_bits.insert(candidate_bits.end(), body_bits.begin(), body_bits.end());
+
+                const auto candidate = builder.parse(candidate_bits, true);
+                if (!parsed_packet) {
+                    bits = candidate_bits;
+                    parsed_packet = candidate;
+                    selected_phase = phase;
+                    selected_header_diagnostics = header_diagnostics;
+                    selected_body_diagnostics = body_diagnostics;
+                }
+
+                if (candidate && candidate->valid) {
+                    const double combined_metric =
+                        header_diagnostics.path_metric + body_diagnostics.path_metric;
+                    if (combined_metric < best_valid_metric) {
+                        best_valid_metric = combined_metric;
+                        bits = candidate_bits;
+                        parsed_packet = candidate;
+                        selected_phase = phase;
+                        selected_header_diagnostics = header_diagnostics;
+                        selected_body_diagnostics = body_diagnostics;
+                    }
+                }
+            }
+
+            if (!parsed_packet) {
+                ++m_stats.parse_failures;
+                continue;
+            }
+
+            std::cout << "[RX][FEC-DIAG]"
+                      << " valid=" << (parsed_packet->valid ? 1 : 0)
+                      << " phase=" << selected_phase
+                      << " sequence=" << parsed_packet->header.sequence
+                      << " payload_length=" << get_length(parsed_packet->header)
+                      << " header_metric=" << selected_header_diagnostics.path_metric
+                      << " header_sign_flips=" << selected_header_diagnostics.sign_flip_estimate
+                      << " header_low_conf_run="
+                      << selected_header_diagnostics.longest_unreliable_run
+                      << " body_metric=" << selected_body_diagnostics.path_metric
+                      << " body_sign_flips=" << selected_body_diagnostics.sign_flip_estimate
+                      << " body_low_conf_run="
+                      << selected_body_diagnostics.longest_unreliable_run
+                      << " body_mean_soft=" << selected_body_diagnostics.mean_soft_magnitude
+                      << " body_soft_rms=" << selected_body_diagnostics.soft_rms
+                      << " body_low_conf_threshold="
+                      << selected_body_diagnostics.low_confidence_threshold
+                      << '\n';
+        } else {
+            for (std::size_t phase = 0; phase < SAMPLES_PER_SYMBOL; ++phase) {
+                const auto candidate_bits =
+                    demodulator.bpsk_demodulate(combined, SAMPLES_PER_SYMBOL, phase);
+                const auto candidate = builder.parse(candidate_bits, true);
+
+                if (!parsed_packet) {
+                    bits = candidate_bits;
+                    parsed_packet = candidate;
+                    selected_phase = phase;
+                }
+                if (candidate && candidate->valid) {
+                    bits = candidate_bits;
+                    parsed_packet = candidate;
+                    selected_phase = phase;
+                    break;
+                }
+            }
+
+            if (!parsed_packet) {
+                ++m_stats.parse_failures;
+                continue;
+            }
+
+            if (selected_phase != 0) {
+                std::cout << "[RX] uncoded sampling phase: " << selected_phase << '\n';
+            }
+        }
 
         auto t1 = std::chrono::steady_clock::now();
-
-        const auto parsed_packet = builder.parse(bits);
         auto t2 = std::chrono::steady_clock::now();
 
         if (parsed_packet->valid) {

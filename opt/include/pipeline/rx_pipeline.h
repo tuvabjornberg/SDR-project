@@ -1,6 +1,8 @@
 #pragma once
 
+#include "common/config.h"
 #include "mac/packet.h"
+#include "phy/filter.h"
 #include "phy/synchronizer.h"
 
 #include <chrono>
@@ -30,10 +32,22 @@ struct RxStats {
     PipelineTimings timings;
 };
 
+enum class RxFilterMode {
+    SoftwareRrc,
+    Bypass
+};
+
 class RxPipeline {
   public:
+        explicit RxPipeline(RxFilterMode filter_mode = RxFilterMode::SoftwareRrc,
+                            int tap_count = TAPS, bool cache_taps = false,
+                            bool fec_enabled = true);
+
     std::vector<std::vector<PacketStruct>>
     decode_packets(std::vector<std::vector<std::complex<float>>>& captured_samples, bool mu);
+
+    std::vector<PacketStruct>
+    decode_packets(std::vector<std::vector<std::complex<float>>>& captured_samples);
 
     std::vector<uint8_t> packet_to_msg(std::vector<PacketStruct> received_packets);
 
@@ -63,4 +77,10 @@ class RxPipeline {
     std::vector<std::size_t> m_detected;
 
     RxStats m_stats;
+    RxFilterMode m_filter_mode;
+    int m_tap_count;
+    bool m_cache_taps;
+    bool m_fec_enabled;
+    RRCFilter m_rrc_filter;
+    std::vector<float> m_cached_taps;
 };

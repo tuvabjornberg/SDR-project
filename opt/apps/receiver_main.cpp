@@ -21,12 +21,14 @@ int main(int argc, char** argv) {
     std::cout << "========================================" << std::endl;
 
     std::cout << "RX serial:      " << config.rx_serial << std::endl;
+    std::cout << "FPGA image:     "
+              << (config.fpga_path.empty() ? "UHD default" : config.fpga_path) << std::endl;
     std::cout << "Packets:        " << config.num_packets << std::endl;
     std::cout << "Payload size:   " << config.payload_size << " bytes" << std::endl;
     // std::cout << "Capture time:   " << capture_seconds << " seconds\n";
 
     // Initialize RX SDR only
-    auto rx = std::make_unique<Receiver>(config.rx_serial, config.rx_channels);
+    auto rx = std::make_unique<Receiver>(config.rx_serial, config.rx_channels, config.fpga_path);
 
     const double capture_s = capture_time(config);
     const auto capture_duration = std::chrono::duration<double>(capture_s);

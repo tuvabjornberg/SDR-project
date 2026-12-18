@@ -70,9 +70,13 @@ Transmitter::Transmitter(uhd::usrp::multi_usrp::sptr usrp, std::size_t num_tx_ch
     m_tx_streamer = m_usrp->get_tx_stream(stream_args);
 }
 
-Transmitter::Transmitter(std::string serial, std::size_t num_tx_channels)
+Transmitter::Transmitter(std::string serial, std::size_t num_tx_channels,
+                         const std::string& fpga_path)
     : m_num_tx_channels(num_tx_channels) {
-    uhd::usrp::multi_usrp::sptr usrp = uhd::usrp::multi_usrp::make("serial=" + serial);
+    std::string args = "serial=" + serial;
+    if (!fpga_path.empty())
+        args += ",fpga=" + fpga_path;
+    uhd::usrp::multi_usrp::sptr usrp = uhd::usrp::multi_usrp::make(args);
     m_usrp = usrp;
 
     std::cout << boost::format("Lock mboard clocks: %f") % TX_REF << std::endl;

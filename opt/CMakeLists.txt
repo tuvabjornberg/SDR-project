@@ -81,6 +81,7 @@ target_link_libraries(mac
 
 # PHY layer
 add_library(phy STATIC
+    src/phy/fec.cpp
     src/phy/modulator.cpp
     src/phy/synchronizer.cpp
     src/phy/filter.cpp
@@ -175,6 +176,42 @@ if(BUILD_APPS)
             project_warnings
     )
 
+    add_executable(rrc_coeffs
+        tools/generate_rrc_coeffs.cpp
+    )
+
+    target_link_libraries(rrc_coeffs
+        PRIVATE
+            phy
+            ${UHD_LIBRARIES}
+            ${UHD_STATIC_LIB_LINK_FLAG}
+            ${UHD_STATIC_LIB_DEPS}
+            project_warnings
+    )
+
+    target_include_directories(rrc_coeffs
+        PRIVATE
+            ${UHD_INCLUDE_DIRS}
+    )
+
+    add_executable(rrc_response_sweep
+        tools/rrc_response_sweep.cpp
+    )
+
+    target_link_libraries(rrc_response_sweep
+        PRIVATE
+            phy
+            ${UHD_LIBRARIES}
+            ${UHD_STATIC_LIB_LINK_FLAG}
+            ${UHD_STATIC_LIB_DEPS}
+            project_warnings
+    )
+
+    target_include_directories(rrc_response_sweep
+        PRIVATE
+            ${UHD_INCLUDE_DIRS}
+    )
+
 endif()
 
 if(BUILD_TESTS)
@@ -195,6 +232,156 @@ if(BUILD_TESTS)
     add_test(
         NAME tone_test
         COMMAND tone_test
+    )
+
+    add_executable(siso_tone_test
+        tests/siso_tone_test.cpp
+    )
+
+    target_link_libraries(siso_tone_test
+        PRIVATE
+            radio
+            phy
+            project_warnings
+    )
+
+    add_executable(tx_usb_smoke_test
+        tests/tx_usb_smoke_test.cpp
+    )
+
+    target_link_libraries(tx_usb_smoke_test
+        PRIVATE
+            radio
+            project_warnings
+    )
+
+    set(SISO_TONE_FPGA_IMAGE "" CACHE FILEPATH
+        "Optional FPGA image to load for the siso_tone CTest")
+    set(SISO_TONE_TEST_ARGS --rrc-sweep-tx-rx --response-csv rrc_tx.csv)
+    if(SISO_TONE_FPGA_IMAGE)
+        list(APPEND SISO_TONE_TEST_ARGS --fpga "${SISO_TONE_FPGA_IMAGE}")
+    endif()
+
+    add_test(
+        NAME siso_tone
+        COMMAND siso_tone_test ${SISO_TONE_TEST_ARGS}
+    )
+
+    add_executable(mimo_tone_response_test
+        tests/mimo_tone_response_test.cpp
+    )
+
+    target_link_libraries(mimo_tone_response_test
+        PRIVATE
+            radio
+            phy
+            project_warnings
+    )
+
+    set(MIMO_TONE_FPGA_IMAGE "" CACHE FILEPATH
+        "Optional FPGA image to load for the mimo_tone_response CTest")
+    set(MIMO_TONE_TEST_ARGS --rrc-sweep-tx-rx --response-csv mimo_rrc_response.csv)
+    if(MIMO_TONE_FPGA_IMAGE)
+        list(APPEND MIMO_TONE_TEST_ARGS --fpga "${MIMO_TONE_FPGA_IMAGE}")
+    endif()
+
+    add_test(
+        NAME mimo_tone_response
+        COMMAND mimo_tone_response_test ${MIMO_TONE_TEST_ARGS}
+    )
+
+    add_executable(tx_rx_rrc_test
+        tests/tx_rx_rrc_test.cpp
+    )
+
+    target_link_libraries(tx_rx_rrc_test
+        PRIVATE
+            pipeline
+            radio
+            project_warnings
+    )
+
+    add_executable(rx_pipeline_filter_test
+        tests/rx_pipeline_filter_test.cpp
+    )
+
+    target_link_libraries(rx_pipeline_filter_test
+        PRIVATE
+            pipeline
+            radio
+            project_warnings
+    )
+
+    add_test(
+        NAME rx_pipeline_filter_test
+        COMMAND rx_pipeline_filter_test
+    )
+
+    add_executable(fec_test
+        tests/fec_test.cpp
+    )
+
+    target_link_libraries(fec_test
+        PRIVATE
+            phy
+            project_warnings
+    )
+
+    add_test(
+        NAME fec_test
+        COMMAND fec_test
+    )
+
+    add_executable(modulator_soft_test
+        tests/modulator_soft_test.cpp
+    )
+
+    target_link_libraries(modulator_soft_test
+        PRIVATE
+            phy
+            project_warnings
+    )
+
+    add_test(
+        NAME modulator_soft_test
+        COMMAND modulator_soft_test
+    )
+
+    add_executable(siso
+        tests/siso.cpp
+    )
+
+    target_link_libraries(siso
+        PRIVATE
+            radio
+            pipeline
+            project_warnings
+    )
+
+    add_executable(multi_functional_testing
+        tests/multi_functional_testing.cpp
+    )
+
+    target_link_libraries(multi_functional_testing
+        PRIVATE 
+            phy
+            radio
+            pipeline
+            project_warnings
+    )
+
+    add_executable(sync_cfo_test
+        tests/sync_cfo_test.cpp
+    )
+
+    target_link_libraries(sync_cfo_test
+        PRIVATE
+            phy
+            mac
+            pipeline
+            radio
+            project_warnings
+
     )
 
 endif()
